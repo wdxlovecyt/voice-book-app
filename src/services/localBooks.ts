@@ -77,6 +77,13 @@ export function isLocalBook(source: string) {
   return source === LOCAL_BOOK_SOURCE;
 }
 
+export function deleteLocalBook(bookId: string) {
+  const directory = getBookDirectory(bookId);
+  if (directory.exists) {
+    directory.delete();
+  }
+}
+
 export async function getLocalBookDetail(bookId: string): Promise<BookDetail> {
   return readIndex(bookId).book;
 }
