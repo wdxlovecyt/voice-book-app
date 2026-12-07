@@ -22,6 +22,7 @@
     "plugins": [
       "expo-router",
       "expo-audio",
+      "./plugins/withBookPageView.cjs",
       [
         "expo-splash-screen",
         {
