@@ -1,97 +1,144 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAudioPlaylist, useAudioPlaylistStatus } from 'expo-audio';
+import {
+  clearMissingAudio,
+  deleteAudio,
+  releaseAudioFile,
+  trimAudioCache,
+} from '../services/audioCache';
 
 import {
   analyzeChapterRoles,
-  synthesizeChapterSegment,
+  getAudio,
+  getTextDuration,
   type ChapterRoleSegment,
-  type ChapterSpeechSegment,
 } from '../services/chapterSpeech';
 import type { NarrationMode } from '../services/listeningProgress';
-import { deleteTtsAudio } from '../services/tts';
+import { type TtsAudio } from '../services/tts';
 import type { BookChapterContent } from '../types/book';
-
-const CHARS_PER_SECOND = 4.5;
-const SYNTHESIS_CONCURRENCY = 3;
-const MAX_BUFFERED_TRACKS = 5;
+import { roleVoicesStore } from '../stores/roleVoices';
 
 export const SINGLE_ROLE_SPEAKER = '旁白';
 
-type QueuedChapter = {
-  chapter: BookChapterContent;
-  roleSegments: ChapterRoleSegment[];
-  speechSegments: Array<ChapterSpeechSegment | undefined>;
-  isAnalyzing: boolean;
-  isAnalysisComplete: boolean;
-  analysisRevision: number;
-  speechRevision: number;
+export type AudioRoleSegment = ChapterRoleSegment & {
+  audio?: TtsAudio | null;
+  audioTask?: Promise<void>;
 };
-type PlaylistItem = { chapterId: number; segmentIndex: number };
-type ResumePosition = { segmentIndex: number; segmentTime: number };
 
-function createSingleRoleSegments(content: string): ChapterRoleSegment[] {
-  return content
-    .split(/\r?\n+/)
-    .map((paragraph) => paragraph.trim())
+export type MultiRoleBatch = {
+  subSegment: AudioRoleSegment[];
+  audioTask?: Promise<void>;
+  duration: number;
+};
+
+export type ChapterData = {
+  chapter: BookChapterContent;
+  duration: number;
+  analysisStatus: 'loading' | 'complete' | 'failed';
+  roleSegments: AudioRoleSegment[] | MultiRoleBatch[];
+};
+
+function splitSingleChapter(
+  content: string,
+): Array<{ content: string; duration: number }> {
+  return (content.match(/[^。！？!?\r\n]+[。！？!?]*[”’」』）)]*|[。！？!?]+/g) ?? [])
+    .map((sentence) => sentence.trim())
     .filter(Boolean)
-    .map((text) => ({
-      type: 0,
-      speaker: SINGLE_ROLE_SPEAKER,
-      gender: 'unknown' as const,
-      text,
+    .map((content) => ({
+      content,
+      duration: getTextDuration(content),
     }));
 }
 
-function getSegmentDuration(
-  segment: ChapterRoleSegment,
-  speechSegment?: ChapterSpeechSegment,
-) {
-  if (speechSegment) return speechSegment.audio.duration;
-  const text = segment.text.replace(/\s/g, '');
-  const spoken = text.replace(/[，、；：。！？…“”‘’]/g, '').length;
-  const clauseCount = (text.match(/[，、；：]/g) ?? []).length;
-  const sentenceCount = (text.match(/[。！？]/g) ?? []).length;
-  const ellipsisCount = (text.match(/…+/g) ?? []).length;
-  return spoken / CHARS_PER_SECOND + clauseCount * 0.15 + sentenceCount * 0.4 + ellipsisCount * 0.2;
+function splitMultiChapter(
+  content: string,
+): Array<{ content: string; duration: number }> {
+  const paragraphs = content
+    .split(/\r?\n+/)
+    .map((paragraph) => paragraph.trim())
+    .filter(Boolean);
+
+  return Array.from(
+    { length: Math.ceil(paragraphs.length / 5) },
+    (_, index) => {
+      const segments = paragraphs.slice(index * 5, index * 5 + 5);
+      return {
+        content: segments.join('\n'),
+        duration: segments.reduce(
+          (total, text) => total + getTextDuration(text),
+          0,
+        ),
+      };
+    },
+  );
 }
 
-function getChapterDuration(
-  roleSegments: ChapterRoleSegment[],
-  speechSegments: Array<ChapterSpeechSegment | undefined>,
+
+function findParagraphAtTime(
+  originSegments: BookChapterContent['originSegments'],
+  roleSegments: ChapterData['roleSegments'],
+  time: number,
 ) {
-  return roleSegments.reduce(
-    (total, segment, index) => total + getSegmentDuration(segment, speechSegments[index]),
+  let paragraphIndex = 0;
+  let offset = Math.max(0, time);
+
+  while (paragraphIndex < originSegments.length - 1) {
+    const duration =
+      roleSegments[paragraphIndex]?.duration ??
+      originSegments[paragraphIndex].duration;
+
+    if (offset < duration) break;
+
+    offset -= duration;
+    paragraphIndex += 1;
+  }
+
+  return { paragraphIndex, offset };
+}
+
+function getChapterDuration(data: ChapterData) {
+  return data.chapter.originSegments.reduce(
+    (total, origin, index) =>
+      total + (data.roleSegments[index]?.duration ?? origin.duration),
     0,
   );
 }
 
-function findSegmentAtTime(
-  roleSegments: ChapterRoleSegment[],
-  speechSegments: Array<ChapterSpeechSegment | undefined>,
-  targetTime: number,
-) {
-  let elapsedTime = 0;
-  for (const [index, segment] of roleSegments.entries()) {
-    const duration = getSegmentDuration(segment, speechSegments[index]);
-    if (targetTime <= elapsedTime + duration || index === roleSegments.length - 1) {
-      return { index, offset: Math.max(0, targetTime - elapsedTime) };
+function getSinglePlaybackTime(
+  data: ChapterData,
+  uri: string,
+  segmentTime: number,
+): number | undefined {
+  const segments = data.roleSegments as AudioRoleSegment[];
+  const index = segments.findIndex((segment) => segment?.audio?.uri === uri);
+  if (index < 0) return;
+
+  return data.chapter.originSegments.slice(0, index).reduce(
+    (time, origin, i) => time + (segments[i]?.duration ?? origin.duration),
+    segmentTime,
+  );
+}
+
+function getMultiPlaybackTime(
+  data: ChapterData,
+  uri: string,
+  segmentTime: number,
+): number | undefined {
+  const batches = data.roleSegments as MultiRoleBatch[];
+  let beforeBatch = 0;
+
+  for (const [index, origin] of data.chapter.originSegments.entries()) {
+    const batch = batches[index];
+    let beforeSegment = 0;
+
+    for (const segment of batch?.subSegment ?? []) {
+      if (segment.audio?.uri === uri) {
+        return beforeBatch + beforeSegment + segmentTime;
+      }
+      beforeSegment += segment.duration;
     }
-    elapsedTime += duration;
-  }
-  return null;
-}
 
-function hasChangedVoices(
-  previous: Record<string, string>,
-  current: Record<string, string>,
-) {
-  const speakers = new Set([...Object.keys(previous), ...Object.keys(current)]);
-  return Array.from(speakers).some((speaker) => previous[speaker] !== current[speaker]);
-}
-
-function releaseSpeechSegments(speechSegments: Array<ChapterSpeechSegment | undefined>) {
-  for (const speechSegment of speechSegments) {
-    if (speechSegment) deleteTtsAudio(speechSegment.audio);
+    beforeBatch += batch?.duration ?? origin.duration;
   }
 }
 
@@ -104,397 +151,446 @@ export function useListeningQueue({
   roleVoices: Record<string, string>;
   playbackRate: number;
 }) {
+  const chapterData = useRef(new Map<number, ChapterData>());
   const playlist = useAudioPlaylist({ loop: 'none' });
   const playlistStatus = useAudioPlaylistStatus(playlist);
-  const chaptersRef = useRef(new Map<number, QueuedChapter>());
-  const chapterOrderRef = useRef<number[]>([]);
-  const playlistItemsRef = useRef<PlaylistItem[]>([]);
-  const appendCursorRef = useRef<PlaylistItem | null>(null);
-  const resumeSegmentTimeRef = useRef<number | null>(null);
-  const activeChapterIdRef = useRef<number | null>(null);
-  const shouldPlayRef = useRef(false);
-  const synthesisCountRef = useRef(0);
-  const pendingSynthesisRef = useRef(new Set<string>());
-  const queueRevisionRef = useRef(0);
-  const narrationModeRef = useRef(narrationMode);
-  const roleVoicesRef = useRef(roleVoices);
-  const previousRoleVoicesRef = useRef(roleVoices);
-  const playbackRateRef = useRef(playbackRate);
-  const playlistStatusRef = useRef(playlistStatus);
-  const lastTrackIndexRef = useRef(-1);
-  const [queueVersion, setQueueVersion] = useState(0);
+  const [currentChapterId, setCurrentChapterId] = useState<number | null>(null);
   const [playbackRequested, setPlaybackRequested] = useState(false);
+  const [currentTime, setCurrentTime] = useState<number | null>(null);
+  const [playlistTotalTime, setPlaylistTotalTime] = useState(0);
+  const playVersion = useRef(0);
+  const positionedVersion = useRef<number | null>(null);
 
-  playlistStatusRef.current = playlistStatus;
+  // 首次挂载时执行，之后每次入队数量变化再检查。
+  useEffect(() => {
+    trimAudioCache(playlist.sources.map((source) => source.uri));
+  }, [playlistStatus.trackCount]);
 
-  const publish = useCallback(() => setQueueVersion((version) => version + 1), []);
-  const getChapter = useCallback(
-    (chapterId: number | null) => chapterId === null ? undefined : chaptersRef.current.get(chapterId),
-    [],
-  );
-  const getCurrentPlaylistItem = useCallback(() => {
-    const { currentIndex, trackCount } = playlistStatusRef.current;
-    return trackCount > 0 && currentIndex >= 0
-      ? playlistItemsRef.current[currentIndex] ?? null
-      : null;
-  }, []);
-  const getFollowingItem = useCallback((item: PlaylistItem): PlaylistItem | null => {
-    const chapterIndex = chapterOrderRef.current.indexOf(item.chapterId);
-    const chapter = getChapter(item.chapterId);
-    if (chapterIndex < 0 || !chapter) return null;
-    if (item.segmentIndex + 1 < chapter.roleSegments.length) {
-      return { chapterId: item.chapterId, segmentIndex: item.segmentIndex + 1 };
-    }
-    const nextChapterId = chapterOrderRef.current[chapterIndex + 1];
-    return nextChapterId ? { chapterId: nextChapterId, segmentIndex: 0 } : null;
-  }, [getChapter]);
+  const addAudio = (audio: TtsAudio) => {
+    playlist.add({ uri: audio.uri });
+    setPlaylistTotalTime((total) => total + audio.duration);
+  };
 
-  const clearQueuedAudio = useCallback(() => {
-    queueRevisionRef.current += 1;
-    for (const chapter of chaptersRef.current.values()) {
-      chapter.speechRevision += 1;
-      releaseSpeechSegments(chapter.speechSegments);
-    }
-    chaptersRef.current.clear();
-    chapterOrderRef.current = [];
-    playlistItemsRef.current = [];
-    appendCursorRef.current = null;
-    pendingSynthesisRef.current.clear();
+  const clear = () => {
+    playVersion.current += 1;
+    positionedVersion.current = null;
     playlist.clear();
-  }, [playlist]);
+    setPlaylistTotalTime(0);
+    setCurrentTime(null);
+  };
 
-  const resetPlaylist = useCallback((start: PlaylistItem | null) => {
-    playlist.clear();
-    playlistItemsRef.current = [];
-    appendCursorRef.current = start;
-    resumeSegmentTimeRef.current = null;
-    lastTrackIndexRef.current = -1;
-  }, [playlist]);
-
-  const getBufferedTrackCount = useCallback(() => {
-    const currentIndex = Math.max(0, playlistStatusRef.current.currentIndex);
-    return Math.max(0, playlistItemsRef.current.length - currentIndex);
-  }, []);
-
-  const discardCompletedChapters = useCallback((item: PlaylistItem) => {
-    if (activeChapterIdRef.current === item.chapterId) return;
-    activeChapterIdRef.current = item.chapterId;
-    const activeIndex = chapterOrderRef.current.indexOf(item.chapterId);
-    if (activeIndex <= 0) return;
-    for (const chapterId of chapterOrderRef.current.slice(0, activeIndex)) {
-      const chapter = chaptersRef.current.get(chapterId);
-      if (chapter) {
-        chapter.speechRevision += 1;
-        chaptersRef.current.delete(chapterId);
-      }
-    }
-    chapterOrderRef.current = chapterOrderRef.current.slice(activeIndex);
-  }, []);
-
-  const appendReadyTracks = useCallback(() => {
-    let cursor = appendCursorRef.current;
-    let didAppend = false;
-    while (cursor && getBufferedTrackCount() < MAX_BUFFERED_TRACKS) {
-      const chapter = getChapter(cursor.chapterId);
-      if (!chapter) break;
-      const speechSegment = chapter.speechSegments[cursor.segmentIndex];
-      if (!speechSegment) {
-        if (chapter.isAnalysisComplete && cursor.segmentIndex >= chapter.roleSegments.length) {
-          const chapterIndex = chapterOrderRef.current.indexOf(cursor.chapterId);
-          const nextChapterId = chapterOrderRef.current[chapterIndex + 1];
-          cursor = nextChapterId ? { chapterId: nextChapterId, segmentIndex: 0 } : null;
-          appendCursorRef.current = cursor;
-          continue;
-        }
-        break;
-      }
-      const isFirstTrack = playlistItemsRef.current.length === 0;
-      playlist.add({ uri: speechSegment.audio.uri });
-      playlistItemsRef.current.push(cursor);
-      appendCursorRef.current = getFollowingItem(cursor);
-      cursor = appendCursorRef.current;
-      didAppend = true;
-      if (isFirstTrack) {
-        playlist.playbackRate = playbackRateRef.current;
-        const resumeTime = resumeSegmentTimeRef.current;
-        resumeSegmentTimeRef.current = null;
-        if (resumeTime) void playlist.seekTo(resumeTime);
-      }
-    }
-    if (didAppend && shouldPlayRef.current) playlist.play();
-    if (didAppend) publish();
-    return didAppend;
-  }, [getBufferedTrackCount, getChapter, getFollowingItem, playlist, publish]);
-
-  const scheduleSynthesis = useCallback(() => {
-    function findNextSegment() {
-      if (getBufferedTrackCount() + pendingSynthesisRef.current.size >= MAX_BUFFERED_TRACKS) {
-        return null;
-      }
-      const cursor = appendCursorRef.current;
-      const firstChapterIndex = cursor
-        ? chapterOrderRef.current.indexOf(cursor.chapterId)
-        : chapterOrderRef.current.length;
-      for (let chapterIndex = Math.max(0, firstChapterIndex); chapterIndex < chapterOrderRef.current.length; chapterIndex += 1) {
-        const chapterId = chapterOrderRef.current[chapterIndex];
-        const chapter = chaptersRef.current.get(chapterId);
-        if (!chapter) continue;
-        for (const [segmentIndex, segment] of chapter.roleSegments.entries()) {
-          if (cursor && chapterIndex === firstChapterIndex && segmentIndex < cursor.segmentIndex) continue;
-          const key = `${chapterId}:${segmentIndex}`;
-          if (chapter.speechSegments[segmentIndex] || pendingSynthesisRef.current.has(key) || !roleVoicesRef.current[segment.speaker]) continue;
-          return { chapterId, segmentIndex, segment, key, revision: chapter.speechRevision };
-        }
-      }
-      return null;
-    }
-
-    while (synthesisCountRef.current < SYNTHESIS_CONCURRENCY) {
-      const next = findNextSegment();
-      if (!next) break;
-      synthesisCountRef.current += 1;
-      pendingSynthesisRef.current.add(next.key);
-      void synthesizeChapterSegment(next.segment, roleVoicesRef.current[next.segment.speaker])
-        .then((speechSegment) => {
-          const chapter = chaptersRef.current.get(next.chapterId);
-          if (!chapter || chapter.speechRevision !== next.revision) {
-            deleteTtsAudio(speechSegment.audio);
-            return;
-          }
-          chapter.speechSegments[next.segmentIndex] = speechSegment;
-          appendReadyTracks();
-          publish();
-        })
-        .catch(() => {})
-        .finally(() => {
-          pendingSynthesisRef.current.delete(next.key);
-          synthesisCountRef.current -= 1;
-          scheduleSynthesis();
+  const clearNarrationData = (mode: NarrationMode) => {
+    clear();
+    for (const data of chapterData.current.values()) {
+      data.roleSegments
+        .flatMap((segment) =>
+          'subSegment' in segment ? segment.subSegment : [segment],
+        )
+        .forEach((segment) => {
+          void deleteAudio(segment);
         });
+      data.roleSegments = [];
+      data.chapter.originSegments = mode === 'single'
+        ? splitSingleChapter(data.chapter.content)
+        : splitMultiChapter(data.chapter.content);
+      data.duration = getChapterDuration(data);
     }
-  }, [appendReadyTracks, getBufferedTrackCount, publish]);
+  };
 
-  const analyzeQueuedChapter = useCallback((chapter: QueuedChapter) => {
-    if (narrationModeRef.current === 'single') {
-      chapter.roleSegments = createSingleRoleSegments(chapter.chapter.content);
-      chapter.isAnalysisComplete = true;
-      appendReadyTracks();
-      publish();
-      scheduleSynthesis();
-      return;
-    }
-    chapter.isAnalyzing = true;
-    publish();
-    const revision = chapter.analysisRevision;
-    void analyzeChapterRoles(chapter.chapter.content, (segments) => {
-      if (chaptersRef.current.get(chapter.chapter.chapter_id) !== chapter || chapter.analysisRevision !== revision) return;
-      chapter.roleSegments.push(...segments);
-      appendReadyTracks();
-      publish();
-      scheduleSynthesis();
-    })
-      .catch(() => {
-        if (chaptersRef.current.get(chapter.chapter.chapter_id) === chapter && chapter.analysisRevision === revision) {
-          chapter.roleSegments = [];
-        }
-      })
-      .finally(() => {
-        if (chaptersRef.current.get(chapter.chapter.chapter_id) !== chapter || chapter.analysisRevision !== revision) return;
-        chapter.isAnalyzing = false;
-        chapter.isAnalysisComplete = true;
-        appendReadyTracks();
-        publish();
-        scheduleSynthesis();
+  const bufferSingleAudio = (currentChapterId: number, currentTime: number) => {
+    const data = chapterData.current.get(currentChapterId);
+    if (!data) return;
+    const version = playVersion.current;
+
+    const { paragraphIndex, offset } = findParagraphAtTime(
+      data.chapter.originSegments,
+      data.roleSegments,
+      Math.max(currentTime, playlistTotalTime),
+    );
+
+    const loadNext = (index: number, bufferedTime: number, offset = 0) => {
+      const origin = data.chapter.originSegments[index];
+      if (!origin) return;
+
+      const task = loadSingleAudio(currentChapterId, index);
+      if (!task) return;
+
+      void task.then(() => {
+        const audio = data.roleSegments[index]?.audio;
+        if (audio) releaseAudioFile(audio.uri);
+        if (version !== playVersion.current) return;
+
+        if (!audio) return;
+        if (playlist.sources.some((source) => source.uri === audio.uri)) return;
+
+        addAudio(audio);
       });
-  }, [appendReadyTracks, publish, scheduleSynthesis]);
 
-  const createQueuedChapter = useCallback((bookChapter: BookChapterContent) => {
-    const chapter: QueuedChapter = {
-      chapter: bookChapter,
-      roleSegments: [],
-      speechSegments: [],
-      isAnalyzing: false,
-      isAnalysisComplete: false,
-      analysisRevision: queueRevisionRef.current,
-      speechRevision: queueRevisionRef.current,
+      const duration = data.roleSegments[index]?.duration ?? origin.duration;
+      const expectedBuffer = bufferedTime + Math.max(0, duration - offset);
+      if (expectedBuffer >= 10) return;
+
+      loadNext(index + 1, expectedBuffer);
     };
-    chaptersRef.current.set(bookChapter.chapter_id, chapter);
-    chapterOrderRef.current.push(bookChapter.chapter_id);
-    analyzeQueuedChapter(chapter);
-    return chapter;
-  }, [analyzeQueuedChapter]);
 
-  const replaceChapter = useCallback((bookChapter: BookChapterContent, resumePosition?: ResumePosition) => {
-    const shouldResume = shouldPlayRef.current;
-    clearQueuedAudio();
-    shouldPlayRef.current = shouldResume;
-    setPlaybackRequested(shouldResume);
-    activeChapterIdRef.current = bookChapter.chapter_id;
-    resetPlaylist({
-      chapterId: bookChapter.chapter_id,
-      segmentIndex: Math.max(0, resumePosition?.segmentIndex ?? 0),
-    });
-    resumeSegmentTimeRef.current = Math.max(0, resumePosition?.segmentTime ?? 0) || null;
-    createQueuedChapter(bookChapter);
-    publish();
-  }, [clearQueuedAudio, createQueuedChapter, publish, resetPlaylist]);
+    loadNext(
+      paragraphIndex,
+      Math.max(0, playlistTotalTime - currentTime),
+      offset,
+    );
+  };
 
-  const prefetchChapter = useCallback((bookChapter: BookChapterContent) => {
-    if (chaptersRef.current.has(bookChapter.chapter_id)) return;
-    createQueuedChapter(bookChapter);
-    if (!appendCursorRef.current) {
-      appendCursorRef.current = { chapterId: bookChapter.chapter_id, segmentIndex: 0 };
+  const bufferMultiAudio = (currentChapterId: number, currentTime: number) => {
+    const data = chapterData.current.get(currentChapterId);
+    if (!data) return;
+    const version = playVersion.current;
+    const batches = data.roleSegments as MultiRoleBatch[];
+
+    const { paragraphIndex, offset } = findParagraphAtTime(
+      data.chapter.originSegments,
+      batches,
+      Math.max(currentTime, playlistTotalTime),
+    );
+
+    const loadNext = (
+      batchIndex: number,
+      segmentIndex: number,
+      bufferedTime: number,
+      offset = 0,
+      previousAudioTask: Promise<unknown> = Promise.resolve(),
+    ) => {
+      // 立即发起角色分析，不等待上一段音频。
+      const batch = analyzeMultiBatch(currentChapterId, batchIndex);
+      if (!batch) return;
+
+      void batch.audioTask!.then(() => {
+        if (version !== playVersion.current) return;
+
+        const segment = batch.subSegment[segmentIndex];
+        if (!segment) {
+          loadNext(batchIndex + 1, 0, bufferedTime, 0, previousAudioTask);
+          return;
+        }
+
+        if (offset >= segment.duration) {
+          loadNext(
+            batchIndex,
+            segmentIndex + 1,
+            bufferedTime,
+            offset - segment.duration,
+            previousAudioTask,
+          );
+          return;
+        }
+
+        const task = loadMultiAudio(
+          currentChapterId,
+          batchIndex,
+          segmentIndex,
+          previousAudioTask,
+        );
+        if (!task) return;
+
+        void task.then(() => {
+          const audio = segment.audio;
+          if (audio) releaseAudioFile(audio.uri);
+          if (version !== playVersion.current) return;
+
+          if (!audio) return;
+          if (playlist.sources.some((source) => source.uri === audio.uri)) return;
+
+          addAudio(audio);
+        });
+
+        const expectedBuffer =
+          bufferedTime + Math.max(0, segment.duration - offset);
+        if (expectedBuffer >= 30) return;
+
+        // 与单音色相同：在音频 task.then 外安排下一段。
+        loadNext(
+          batchIndex,
+          segmentIndex + 1,
+          expectedBuffer,
+          0,
+          task,
+        );
+      });
+    };
+
+    loadNext(
+      paragraphIndex,
+      0,
+      Math.max(0, playlistTotalTime - currentTime),
+      offset,
+    );
+  };
+
+  useEffect(() => {
+    if (currentTime === null) return;
+    if (
+      playlistTotalTime >= currentTime + (narrationMode === 'multi' ? 30 : 10)
+    ) return;
+    if (currentChapterId === null) return;
+
+    if (narrationMode === 'single') {
+      bufferSingleAudio(currentChapterId, currentTime);
+    } else {
+      bufferMultiAudio(currentChapterId, currentTime);
     }
-    appendReadyTracks();
-    scheduleSynthesis();
-    publish();
-  }, [appendReadyTracks, createQueuedChapter, publish, scheduleSynthesis]);
+  }, [currentTime, playlistTotalTime, narrationMode]);
 
-  const startFrom = useCallback((segmentIndex: number, segmentTime = 0) => {
-    const chapterId = activeChapterIdRef.current;
-    if (chapterId === null) return;
-    resetPlaylist({ chapterId, segmentIndex: Math.max(0, segmentIndex) });
-    resumeSegmentTimeRef.current = Math.max(0, segmentTime) || null;
-    shouldPlayRef.current = true;
-    setPlaybackRequested(true);
-    appendReadyTracks();
-    scheduleSynthesis();
-    publish();
-  }, [appendReadyTracks, publish, resetPlaylist, scheduleSynthesis]);
+
+  const initChapter = (
+    chapter: BookChapterContent,
+    mode: NarrationMode = narrationMode,
+  ) => {
+    if (chapterData.current.has(chapter.chapter_id)) {
+      return chapterData.current.get(chapter.chapter_id)!.duration;
+    }
+
+    chapter.originSegments = mode === 'single'
+      ? splitSingleChapter(chapter.content)
+      : splitMultiChapter(chapter.content);
+
+    const data: ChapterData = {
+      chapter,
+      duration: 0,
+      analysisStatus: 'loading',
+      roleSegments: [],
+    };
+    data.duration = getChapterDuration(data);
+    chapterData.current.set(chapter.chapter_id, data);
+    return data.duration;
+  };
+
+  const loadSingleAudio = (chapterId: number, index: number) => {
+    const data = chapterData.current.get(chapterId);
+    const origin = data?.chapter.originSegments[index];
+    if (!data || !origin) return;
+
+    if (!data.roleSegments[index]) {
+      data.roleSegments[index] = {
+        type: 0,
+        speaker: SINGLE_ROLE_SPEAKER,
+        gender: 'unknown',
+        text: origin.content,
+        duration: origin.duration,
+      };
+    }
+
+    const segment = data.roleSegments[index];
+    clearMissingAudio(segment);
+    if (segment.audioTask) return segment.audioTask;
+
+    const voice = roleVoices[segment.speaker];
+    if (!voice) return;
+
+    const task = (
+      data.roleSegments[index - 1]?.audioTask ?? Promise.resolve()
+    ).then(async () => {
+      const result = await getAudio(segment, voice);
+      segment.audio = result?.audio ?? null;
+      segment.duration = result?.audio.duration ?? 0;
+      data.duration = getChapterDuration(data);
+    });
+
+    segment.audioTask = task;
+    return task;
+  };
+
+  const analyzeMultiBatch = (
+    chapterId: number,
+    batchIndex: number,
+  ) => {
+    const data = chapterData.current.get(chapterId);
+    const origin = data?.chapter.originSegments[batchIndex];
+    if (!data || !origin) return;
+
+    const batches = data.roleSegments as MultiRoleBatch[];
+    const batch = (batches[batchIndex] ??= {
+      subSegment: [],
+      duration: origin.duration,
+    });
+    batch.audioTask ??= analyzeChapterRoles([origin.content])
+      .then(async (segments) => {
+        batch.subSegment.push(...segments);
+        await roleVoicesStore.addRoles(segments);
+      });
+
+    return batch;
+  };
+
+  const loadMultiAudio = (
+    chapterId: number,
+    batchIndex: number,
+    segmentIndex: number,
+    previousAudioTask: Promise<unknown>,
+  ) => {
+    const data = chapterData.current.get(chapterId);
+    if (!data) return;
+
+    const batch = analyzeMultiBatch(chapterId, batchIndex);
+    if (!batch) return;
+
+    const segment = batch.subSegment[segmentIndex];
+    if (!segment) return;
+    clearMissingAudio(segment);
+    if (segment.audioTask) return segment.audioTask;
+
+    segment.audioTask = Promise.all([
+      previousAudioTask,
+      batch.audioTask,
+    ]).then(async () => {
+      const voice = roleVoicesStore.multi[segment.speaker];
+      if (!voice) return;
+
+      const result = await getAudio(segment, voice);
+      segment.audio = result?.audio ?? null;
+      segment.duration = result?.audio.duration ?? 0;
+      batch.duration = batch.subSegment.reduce(
+        (total, segment) => total + segment.duration,
+        0,
+      );
+      data.duration = getChapterDuration(data);
+    });
+
+    return segment.audioTask;
+  };
 
   const play = useCallback(() => {
-    shouldPlayRef.current = true;
     setPlaybackRequested(true);
-    if (playlistItemsRef.current.length > 0) playlist.play();
-    else appendReadyTracks();
-    scheduleSynthesis();
-  }, [appendReadyTracks, playlist, scheduleSynthesis]);
+  }, []);
+
+  useEffect(() => {
+    if (!playbackRequested || currentTime === null) return;
+    if (positionedVersion.current === playVersion.current) {
+      if (
+        !playlistStatus.playing &&
+        !playlistStatus.isBuffering &&
+        playlistStatus.duration > 0 &&
+        playlistStatus.currentTime >= playlistStatus.duration - 0.02 &&
+        playlistStatus.currentIndex + 1 < playlistStatus.trackCount
+      ) {
+        playlist.next();
+      }
+      playlist.play();
+      return;
+    }
+
+    const data = chapterData.current.get(currentChapterId!);
+    if (!data) return;
+
+    const { paragraphIndex, offset } = findParagraphAtTime(
+      data.chapter.originSegments,
+      data.roleSegments,
+      currentTime,
+    );
+    let audio: TtsAudio | null | undefined;
+    let segmentTime = offset;
+
+    if (narrationMode === 'single') {
+      audio = (data.roleSegments as AudioRoleSegment[])[paragraphIndex]?.audio;
+    } else {
+      const batch = (data.roleSegments as MultiRoleBatch[])[paragraphIndex];
+      if (!batch) return;
+
+      for (const subSegment of batch.subSegment) {
+        if (segmentTime < subSegment.duration) {
+          audio = subSegment.audio;
+          break;
+        }
+        segmentTime -= subSegment.duration;
+      }
+    }
+    if (!audio) return;
+
+    const index = playlist.sources.findIndex(
+      (source) => source.uri === audio.uri,
+    );
+    if (index < 0) return;
+
+    playlist.skipTo(index);
+    positionedVersion.current = playVersion.current;
+    void playlist.seekTo(segmentTime).then(() => {
+      playlist.play();
+    });
+  }, [playbackRequested, playlistStatus.trackCount]);
 
   const pause = useCallback(() => {
-    shouldPlayRef.current = false;
     setPlaybackRequested(false);
     playlist.pause();
   }, [playlist]);
 
   const seekToProgress = useCallback(async (value: number) => {
-    const chapter = getChapter(activeChapterIdRef.current);
+    playVersion.current += 1;
+    playlist.pause();
+    const chapter = currentChapterId === null
+      ? undefined
+      : chapterData.current.get(currentChapterId);
     if (!chapter) return;
-    const duration = getChapterDuration(chapter.roleSegments, chapter.speechSegments);
-    const target = findSegmentAtTime(
-      chapter.roleSegments,
-      chapter.speechSegments,
-      Math.min(1, Math.max(0, value)) * duration,
+    setCurrentTime(
+      Math.min(1, Math.max(0, value)) * chapter.duration,
     );
-    if (!target) return;
-    const currentItem = getCurrentPlaylistItem();
-    if (currentItem?.chapterId === chapter.chapter.chapter_id && currentItem.segmentIndex === target.index) {
-      shouldPlayRef.current = true;
-      setPlaybackRequested(true);
-      await playlist.seekTo(target.offset);
-      playlist.play();
-      return;
-    }
-    startFrom(target.index, target.offset);
-  }, [getChapter, getCurrentPlaylistItem, playlist, startFrom]);
+  }, [currentChapterId, playlist]);
 
   useEffect(() => {
-    playbackRateRef.current = playbackRate;
     playlist.playbackRate = playbackRate;
   }, [playbackRate, playlist]);
 
   useEffect(() => {
-    const currentIndex = playlistStatus.currentIndex;
-    if (playlistStatus.trackCount === 0 || currentIndex < 0 || currentIndex === lastTrackIndexRef.current) return;
-    const previousIndex = lastTrackIndexRef.current;
-    lastTrackIndexRef.current = currentIndex;
-    if (previousIndex >= 0 && previousIndex < currentIndex) {
-      const completedItem = playlistItemsRef.current[previousIndex];
-      const chapter = completedItem && chaptersRef.current.get(completedItem.chapterId);
-      const speech = completedItem && chapter?.speechSegments[completedItem.segmentIndex];
-      if (speech) {
-        deleteTtsAudio(speech.audio);
-        chapter.speechSegments[completedItem.segmentIndex] = undefined;
-      }
-    }
-    const currentItem = playlistItemsRef.current[currentIndex];
-    if (currentItem) discardCompletedChapters(currentItem);
-    appendReadyTracks();
-    scheduleSynthesis();
-    publish();
-  }, [appendReadyTracks, discardCompletedChapters, playlistStatus.currentIndex, playlistStatus.trackCount, publish, scheduleSynthesis]);
+    if (positionedVersion.current !== playVersion.current) return;
+    if (currentChapterId === null) return;
 
-  useEffect(() => {
-    roleVoicesRef.current = roleVoices;
-    if (!hasChangedVoices(previousRoleVoicesRef.current, roleVoices)) {
-      scheduleSynthesis();
-      return;
-    }
-    previousRoleVoicesRef.current = roleVoices;
-    const currentItem = getCurrentPlaylistItem();
-    for (const chapterId of chapterOrderRef.current) {
-      const chapter = chaptersRef.current.get(chapterId);
-      if (!chapter) continue;
-      if (currentItem && chapterOrderRef.current.indexOf(chapterId) < chapterOrderRef.current.indexOf(currentItem.chapterId)) continue;
-      const firstStaleIndex = currentItem?.chapterId === chapterId ? currentItem.segmentIndex + 1 : 0;
-      chapter.speechRevision += 1;
-      releaseSpeechSegments(chapter.speechSegments.slice(firstStaleIndex));
-      chapter.speechSegments = chapter.speechSegments.slice(0, firstStaleIndex);
-    }
-    resetPlaylist(currentItem ? getFollowingItem(currentItem) : appendCursorRef.current);
-    scheduleSynthesis();
-    publish();
-  }, [getCurrentPlaylistItem, getFollowingItem, publish, resetPlaylist, roleVoices, scheduleSynthesis]);
+    const data = chapterData.current.get(currentChapterId);
+    const uri = playlist.sources[playlist.currentIndex]?.uri;
+    if (!data || !uri) return;
 
-  useEffect(() => { narrationModeRef.current = narrationMode; }, [narrationMode]);
-  const modeRef = useRef(narrationMode);
-  useEffect(() => {
-    if (modeRef.current === narrationMode) return;
-    modeRef.current = narrationMode;
-    const chapter = getChapter(activeChapterIdRef.current)?.chapter;
-    if (chapter) replaceChapter(chapter);
-  }, [getChapter, narrationMode, replaceChapter]);
-  useEffect(() => () => { clearQueuedAudio(); }, [clearQueuedAudio]);
+    const time = narrationMode === 'single'
+      ? getSinglePlaybackTime(data, uri, playlist.currentTime)
+      : getMultiPlaybackTime(data, uri, playlist.currentTime);
+    if (time === undefined) return;
 
-  const activeChapter = getChapter(activeChapterIdRef.current);
-  const currentItem = getCurrentPlaylistItem();
-  const currentIndex = currentItem?.segmentIndex ?? appendCursorRef.current?.segmentIndex ?? 0;
-  const chapterDuration = activeChapter
-    ? getChapterDuration(activeChapter.roleSegments, activeChapter.speechSegments)
-    : 0;
-  const elapsedDuration = activeChapter
-    ? Math.min(
-      chapterDuration,
-      activeChapter.roleSegments.slice(0, currentIndex).reduce(
-        (total, segment, index) => total + getSegmentDuration(segment, activeChapter.speechSegments[index]),
-        0,
-      ) + Math.max(0, currentItem ? playlistStatus.currentTime : 0),
-    )
-    : 0;
-  const allRoleSegments = useMemo(
-    () => chapterOrderRef.current.flatMap((chapterId) => chaptersRef.current.get(chapterId)?.roleSegments ?? []),
-    [queueVersion],
-  );
+    setCurrentTime(time);
+  }, [playlistStatus.currentTime]);
+
+  const activeChapter = currentChapterId === null
+    ? undefined
+    : chapterData.current.get(currentChapterId);
+  const transcript = narrationMode === 'single'
+    ? ((activeChapter?.roleSegments ?? []) as AudioRoleSegment[]).filter(Boolean)
+    : ((activeChapter?.roleSegments ?? []) as MultiRoleBatch[])
+        .flatMap((batch) => batch.subSegment);
+  const currentUri = playlist.sources[playlistStatus.currentIndex]?.uri;
+  const currentIndex = currentUri
+    ? transcript.findIndex(
+        (segment) => segment?.audio?.uri === currentUri,
+      )
+    : -1;
+  const chapterDuration = activeChapter?.duration ?? 0;
 
   return {
+    initChapter,
+    clear,
+    clearNarrationData,
+    setCurrentChapterId,
+    setCurrentTime,
     chapter: activeChapter?.chapter ?? null,
     roleSegments: activeChapter?.roleSegments ?? [],
-    allRoleSegments,
+    transcript,
     currentIndex,
-    hasCurrentAudio: Boolean(activeChapter?.speechSegments[currentIndex]),
     isPlaying: playbackRequested,
-    isRoleAnalysisLoading: Boolean(activeChapter?.isAnalyzing),
-    isAudioLoading: synthesisCountRef.current > 0,
+    isLoading: playbackRequested && !playlistStatus.playing,
+    isRoleAnalysisLoading: activeChapter?.analysisStatus === 'loading',
     pause,
     play,
-    replaceChapter,
-    prefetchChapter,
-    startFrom,
     seekToProgress,
     progress: {
-      currentTime: elapsedDuration,
+      currentTime: currentTime ?? 0,
       duration: chapterDuration,
       segmentTime: Math.max(0, playlistStatus.currentTime),
-      value: chapterDuration > 0 ? Math.min(1, elapsedDuration / chapterDuration) : 0,
+      value: currentTime !== null && chapterDuration > 0
+        ? Math.min(1, currentTime / chapterDuration)
+        : 0,
     },
   };
 }

@@ -14,10 +14,9 @@ import {
   useListeningQueue,
 } from '../hooks/useListeningQueue';
 import {
-  getApibiBookstoreIndex,
-  getBookChapter,
-  getBookDetail,
-} from '../services/books';
+  getLocalBookChapter,
+  getLocalBookDetail,
+} from '../services/localBooks';
 import {
   loadBookListeningProgress,
   loadLatestListeningProgress,
@@ -33,8 +32,7 @@ import {
   saveListeningNarrationSettings,
   saveListeningPlaybackRate,
 } from '../services/listeningPreferences';
-import { listTtsVoices } from '../services/tts';
-import type { ChapterRoleSegment } from '../services/chapterSpeech';
+import { roleVoicesStore } from '../stores/roleVoices';
 import type { BookChapterContent, BookDetail } from '../types/book';
 import type { TtsVoice } from '../types/tts';
 
@@ -43,9 +41,7 @@ const DEFAULT_VOICE = 'zh-CN-XiaoxiaoNeural';
 export type ListeningTarget = Omit<
   ListeningProgress,
   'updatedAt' | 'roleVoices' | 'narrationMode' | 'singleVoice'
-> & {
-  startOffset?: number;
-};
+>;
 
 export type StartListeningOptions = {
   source: string;
@@ -84,31 +80,11 @@ function getChapterKey(target: ListeningTarget) {
   return `${target.source}:${target.bookId}:${target.chapterId}`;
 }
 
-function findRoleSegmentAtOffset(
-  chapter: BookChapterContent,
-  roleSegments: ChapterRoleSegment[],
-  offset: number,
-) {
-  const targetLength =
-    chapter.content.replace(/\s/g, '').length * Math.min(1, Math.max(0, offset));
-  let contentLength = 0;
-
-  for (const [index, segment] of roleSegments.entries()) {
-    contentLength += segment.text.replace(/\s/g, '').length;
-    if (contentLength >= targetLength) {
-      return index;
-    }
-  }
-
-  return null;
-}
-
 export function ListeningProvider({ children }: PropsWithChildren) {
   const [listenTarget, setListenTarget] = useState<ListeningTarget | null>(null);
   const [book, setBook] = useState<BookDetail | null>(null);
-  const [chapter, setChapter] = useState<BookChapterContent | null>(null);
   const [roleVoices, setRoleVoices] = useState<Record<string, string>>({});
-  const [narrationMode, setNarrationMode] = useState<NarrationMode>('multi');
+  const [narrationMode, setNarrationMode] = useState<NarrationMode>('single');
   const [singleVoice, setSingleVoice] = useState(DEFAULT_VOICE);
   const [voices, setVoices] = useState<TtsVoice[]>([]);
   const [isFloatingPlayerVisible, setFloatingPlayerVisible] =
@@ -122,7 +98,6 @@ export function ListeningProvider({ children }: PropsWithChildren) {
   const queuedChapterKeyRef = useRef<string | null>(null);
   const prefetchedChapterIdsRef = useRef(new Set<string>());
   const sessionRequestRef = useRef(0);
-  const appliedPageStartRef = useRef<string | null>(null);
   const queue = useListeningQueue({ narrationMode, playbackRate, roleVoices });
 
   const startListening = useCallback(
@@ -133,22 +108,29 @@ export function ListeningProvider({ children }: PropsWithChildren) {
       startOffset,
     }: StartListeningOptions) => {
       const requestId = ++sessionRequestRef.current;
-      const [savedProgress, globalNarrationSettings] = await Promise.all([
+      const [savedProgress, globalNarrationSettings, chapterContent] = await Promise.all([
         loadBookListeningProgress(source, bookId),
         getListeningNarrationSettings(),
+        getLocalBookChapter(bookId, chapterId),
       ]);
 
       if (requestId !== sessionRequestRef.current) {
         return;
       }
 
-      const startsFromReader = startOffset !== undefined;
+      queue.initChapter(
+        chapterContent,
+        savedProgress?.narrationMode ?? globalNarrationSettings.narrationMode,
+      );
 
       setBook(null);
-      setChapter(null);
       queuedChapterKeyRef.current = null;
-      appliedPageStartRef.current = null;
-      setRoleVoices(savedProgress?.roleVoices ?? {});
+      setRoleVoices({
+        ...savedProgress?.roleVoices,
+        [SINGLE_ROLE_SPEAKER]:
+          savedProgress?.singleVoice ??
+          globalNarrationSettings.singleVoice,
+      });
       setNarrationMode(
         savedProgress?.narrationMode ?? globalNarrationSettings.narrationMode,
       );
@@ -159,14 +141,14 @@ export function ListeningProvider({ children }: PropsWithChildren) {
         source,
         bookId,
         chapterId: String(chapterId),
-        segmentIndex: startsFromReader ? 0 : (savedProgress?.segmentIndex ?? 0),
-        segmentTime: startsFromReader ? 0 : (savedProgress?.segmentTime ?? 0),
-        startOffset: startsFromReader
+        progress: startOffset !== undefined
           ? Math.min(1, Math.max(0, startOffset))
-          : undefined,
+          : savedProgress?.chapterId === String(chapterId)
+            ? savedProgress.progress
+            : 0,
       });
     },
-    [],
+    [queue.initChapter],
   );
 
   const resumeListening = useCallback(async () => {
@@ -192,16 +174,16 @@ export function ListeningProvider({ children }: PropsWithChildren) {
         return;
       }
 
-      appliedPageStartRef.current = null;
+      queue.clear();
+      queue.setCurrentChapterId(chapterId);
+      queue.play();
       setListenTarget({
         ...listenTarget,
         chapterId: String(chapterId),
-        segmentIndex: 0,
-        segmentTime: 0,
-        startOffset: undefined,
+        progress: 0,
       });
     },
-    [listenTarget],
+    [listenTarget, queue.clear, queue.setCurrentChapterId, queue.play],
   );
 
   const updatePlaybackRate = useCallback((rate: number) => {
@@ -229,6 +211,7 @@ export function ListeningProvider({ children }: PropsWithChildren) {
           : roleVoices;
 
       setNarrationMode(mode);
+      queue.clearNarrationData(mode);
       setRoleVoices(nextRoleVoices);
       void saveListeningNarrationSettings({
         narrationMode: mode,
@@ -242,7 +225,7 @@ export function ListeningProvider({ children }: PropsWithChildren) {
         });
       }
     },
-    [listenTarget, roleVoices, singleVoice],
+    [listenTarget, roleVoices, singleVoice, queue.clearNarrationData],
   );
 
   const updateSingleVoice = useCallback(
@@ -270,11 +253,10 @@ export function ListeningProvider({ children }: PropsWithChildren) {
   );
 
   const loadVoices = useCallback(async () => {
-    const availableVoices =
-      voices.length > 0 ? voices : await listTtsVoices();
+    const availableVoices = await roleVoicesStore.loadVoices();
     setVoices(availableVoices);
     return availableVoices;
-  }, [voices]);
+  }, []);
 
   useEffect(() => {
     let isActive = true;
@@ -282,17 +264,8 @@ export function ListeningProvider({ children }: PropsWithChildren) {
     async function loadTabBook() {
       const progress = await loadLatestListeningProgress();
       const latestBook = progress
-        ? await getBookDetail(progress.source, progress.bookId)
-        : await (async () => {
-            const sections = await getApibiBookstoreIndex();
-            const rankedBook = sections.find(
-              (section) => section.id === 'toplist',
-            )?.books[0];
-
-            return rankedBook
-              ? getBookDetail('apibi', rankedBook.id)
-              : null;
-          })();
+        ? await getLocalBookDetail(progress.bookId)
+        : null;
 
       if (isActive && latestBook) {
         setBook((currentBook) => currentBook ?? latestBook);
@@ -306,51 +279,28 @@ export function ListeningProvider({ children }: PropsWithChildren) {
     };
   }, []);
 
-  const replaceChapterForSession = useCallback(
-    (target: ListeningTarget, nextChapter: BookChapterContent) => {
-      const chapterKey = getChapterKey(target);
-      if (queuedChapterKeyRef.current === chapterKey) {
-        return;
-      }
-
-      queuedChapterKeyRef.current = chapterKey;
-      queue.replaceChapter(nextChapter, {
-        segmentIndex: target.segmentIndex,
-        segmentTime: target.segmentTime,
-      });
-    },
-    [queue.replaceChapter],
-  );
 
   useEffect(() => {
     let isCurrentRequest = true;
 
     async function loadSessionChapter() {
       if (!listenTarget) {
-        setChapter(null);
-        return;
-      }
-
-      if (
-        book?.source.source === listenTarget.source &&
-        book.source.book_id === listenTarget.bookId &&
-        chapter?.chapter_id === Number(listenTarget.chapterId)
-      ) {
         return;
       }
 
       const [bookDetail, chapterContent] = await Promise.all([
-        getBookDetail(listenTarget.source, listenTarget.bookId),
-        getBookChapter(
-          listenTarget.source,
+        getLocalBookDetail(listenTarget.bookId),
+        getLocalBookChapter(
           listenTarget.bookId,
-          listenTarget.chapterId,
+          Number(listenTarget.chapterId),
         ),
       ]);
 
       if (isCurrentRequest) {
         setBook(bookDetail);
-        setChapter(chapterContent);
+        const duration = queue.initChapter(chapterContent);
+        queue.setCurrentTime(listenTarget.progress * duration);
+        queue.play();
       }
     }
 
@@ -358,81 +308,9 @@ export function ListeningProvider({ children }: PropsWithChildren) {
     return () => {
       isCurrentRequest = false;
     };
-  }, [book, chapter, listenTarget]);
+  }, [listenTarget, narrationMode]);
 
-  useEffect(() => {
-    if (
-      !chapter ||
-      !listenTarget ||
-      chapter.chapter_id !== Number(listenTarget.chapterId)
-    ) {
-      return;
-    }
 
-    replaceChapterForSession(listenTarget, chapter);
-  }, [chapter, listenTarget, replaceChapterForSession]);
-
-  useEffect(() => {
-    const playingChapter = queue.chapter;
-    if (
-      !listenTarget ||
-      !chapter ||
-      !playingChapter ||
-      chapter.chapter_id !== Number(listenTarget.chapterId) ||
-      playingChapter.chapter_id === chapter.chapter_id
-    ) {
-      return;
-    }
-
-    const nextTarget = {
-      ...listenTarget,
-      chapterId: String(playingChapter.chapter_id),
-      segmentIndex: queue.currentIndex,
-      segmentTime: queue.progress.segmentTime,
-      startOffset: undefined,
-    };
-
-    queuedChapterKeyRef.current = getChapterKey(nextTarget);
-    setListenTarget(nextTarget);
-  }, [
-    chapter,
-    listenTarget,
-    queue.chapter,
-    queue.currentIndex,
-    queue.progress.segmentTime,
-  ]);
-
-  useEffect(() => {
-    if (!chapter || listenTarget?.startOffset === undefined) {
-      return;
-    }
-
-    const startKey =
-      `${listenTarget.source}:${listenTarget.bookId}:` +
-      `${chapter.chapter_id}:${listenTarget.startOffset}`;
-    if (appliedPageStartRef.current === startKey) {
-      return;
-    }
-
-    const segmentIndex = findRoleSegmentAtOffset(
-      chapter,
-      queue.roleSegments,
-      listenTarget.startOffset,
-    );
-    if (segmentIndex === null) {
-      return;
-    }
-
-    appliedPageStartRef.current = startKey;
-    queue.startFrom(segmentIndex);
-  }, [
-    chapter,
-    listenTarget?.bookId,
-    listenTarget?.source,
-    listenTarget?.startOffset,
-    queue.roleSegments,
-    queue.startFrom,
-  ]);
 
   useEffect(() => {
     prefetchedChapterIdsRef.current.clear();
@@ -456,17 +334,13 @@ export function ListeningProvider({ children }: PropsWithChildren) {
     }
 
     prefetchedChapterIdsRef.current.add(prefetchKey);
-    void getBookChapter(
-      listenTarget.source,
-      listenTarget.bookId,
-      String(nextChapterId),
-    )
-      .then(queue.prefetchChapter)
+    void getLocalBookChapter(listenTarget.bookId, nextChapterId)
+      .then(queue.initChapter)
       .catch(() => {});
   }, [
     listenTarget,
     queue.chapter,
-    queue.prefetchChapter,
+    queue.initChapter,
     queue.progress.currentTime,
     queue.progress.duration,
   ]);
@@ -482,8 +356,7 @@ export function ListeningProvider({ children }: PropsWithChildren) {
         source: listenTarget.source,
         bookId: listenTarget.bookId,
         chapterId: String(playingChapter.chapter_id),
-        segmentIndex: queue.currentIndex,
-        segmentTime: queue.progress.segmentTime,
+        progress: queue.progress.value,
         roleVoices,
         narrationMode,
         singleVoice,
@@ -504,9 +377,9 @@ export function ListeningProvider({ children }: PropsWithChildren) {
     listenTarget,
     narrationMode,
     queue.chapter,
-    queue.currentIndex,
     queue.isPlaying,
-    queue.progress.segmentTime,
+    queue.progress.currentTime,
+    queue.progress.value,
     roleVoices,
     singleVoice,
   ]);
@@ -515,7 +388,7 @@ export function ListeningProvider({ children }: PropsWithChildren) {
     let isCurrentRequest = true;
 
     async function ensureRoleVoices() {
-      if (!queue.allRoleSegments.length) {
+      if (!queue.roleSegments.length) {
         return;
       }
 
@@ -533,7 +406,7 @@ export function ListeningProvider({ children }: PropsWithChildren) {
             : {}),
         };
 
-        for (const segment of queue.allRoleSegments) {
+        for (const segment of queue.roleSegments) {
           if (nextRoleVoices[segment.speaker]) {
             continue;
           }
@@ -569,7 +442,7 @@ export function ListeningProvider({ children }: PropsWithChildren) {
   }, [
     listenTarget,
     narrationMode,
-    queue.allRoleSegments,
+    queue.roleSegments,
     roleVoices,
     singleVoice,
     loadVoices,
@@ -580,7 +453,7 @@ export function ListeningProvider({ children }: PropsWithChildren) {
       ...queue,
       playingChapter: queue.chapter,
       book,
-      chapter,
+      chapter: queue.chapter,
       listenTarget,
       narrationMode,
       playbackRate,
@@ -600,7 +473,6 @@ export function ListeningProvider({ children }: PropsWithChildren) {
     }),
     [
       book,
-      chapter,
       listenTarget,
       narrationMode,
       playbackRate,

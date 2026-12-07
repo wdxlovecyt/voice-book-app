@@ -8,7 +8,12 @@ import {
 } from 'react';
 import { File, Paths } from 'expo-file-system';
 
-import { importLocalBook } from '../services/localBooks';
+import {
+  deleteLocalBook,
+  importLocalBook,
+  isLocalBook,
+  LOCAL_BOOK_SOURCE,
+} from '../services/localBooks';
 import type { BookDetail } from '../types/book';
 
 type ReadingProgress = {
@@ -25,6 +30,7 @@ type BookshelfContextValue = {
   books: BookshelfBook[];
   addBook: (book: BookDetail) => void;
   addLocalBook: (fileName: string, content: string) => Promise<void>;
+  removeLocalBook: (bookId: string) => Promise<void>;
   removeBook: (source: string, bookId: string) => void;
   hasBook: (source: string, bookId: string) => boolean;
   updateReadingProgress: (
@@ -58,7 +64,9 @@ export function BookshelfProvider({ children }: PropsWithChildren) {
         };
 
         if (isCurrentRequest && Array.isArray(savedData.books)) {
-          setBooks(savedData.books);
+          setBooks(
+            savedData.books.filter((book) => isLocalBook(book.source.source)),
+          );
         }
       } catch {
         // 书架文件损坏或读取失败时，以空书架继续运行。
@@ -81,23 +89,17 @@ export function BookshelfProvider({ children }: PropsWithChildren) {
       return;
     }
 
-    const writeTimer = setTimeout(() => {
-      try {
-        const storageFile = new File(Paths.document, STORAGE_FILE_NAME);
+    try {
+      const storageFile = new File(Paths.document, STORAGE_FILE_NAME);
 
-        if (!storageFile.exists) {
-          storageFile.create({ intermediates: true });
-        }
-
-        storageFile.write(JSON.stringify({ books }));
-      } catch {
-        // 写入失败不阻断书架和阅读功能。
+      if (!storageFile.exists) {
+        storageFile.create({ intermediates: true });
       }
-    }, 400);
 
-    return () => {
-      clearTimeout(writeTimer);
-    };
+      storageFile.write(JSON.stringify({ books }));
+    } catch {
+      // 写入失败不阻断书架和阅读功能。
+    }
   }, [books, isStorageLoaded]);
 
   const value = useMemo(
@@ -138,6 +140,16 @@ export function BookshelfProvider({ children }: PropsWithChildren) {
             },
           },
         ]);
+      },
+      removeLocalBook: async (bookId: string) => {
+        deleteLocalBook(bookId);
+        setBooks((currentBooks) =>
+          currentBooks.filter(
+            (book) =>
+              book.source.source !== LOCAL_BOOK_SOURCE ||
+              book.source.book_id !== bookId,
+          ),
+        );
       },
       removeBook: (source: string, bookId: string) => {
         setBooks((currentBooks) =>

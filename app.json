@@ -1,23 +1,23 @@
 {
   "expo": {
-    "name": "笔趣阁",
-    "slug": "voice-book-app",
-    "version": "1.1.9",
+    "name": "小猫听书-畅听本地TXT小说",
+    "slug": "local-voice-book",
+    "version": "1.0.0",
     "icon": "./assets/images/icon.png",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
     "android": {
       "adaptiveIcon": {
         "foregroundImage": "./assets/images/icon-foreground.png",
-        "backgroundColor": "#FF3B18"
+        "backgroundImage": "./assets/images/icon-background.png",
+        "backgroundColor": "#FF0002"
       },
       "permissions": [
         "android.permission.RECORD_AUDIO",
-        "android.permission.MODIFY_AUDIO_SETTINGS",
-        "android.permission.REQUEST_INSTALL_PACKAGES"
+        "android.permission.MODIFY_AUDIO_SETTINGS"
       ],
-      "package": "com.anonymous.voicebookapp",
-      "versionCode": 20
+      "package": "com.dawson.localvoicebook",
+      "versionCode": 1
     },
     "plugins": [
       "expo-router",
@@ -25,7 +25,7 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#FFF7ED",
+          "backgroundColor": "#D95F3C",
           "image": "./assets/images/splash-icon.png",
           "imageWidth": 180
         }

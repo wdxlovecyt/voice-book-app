@@ -11,14 +11,13 @@ import {
 } from 'react-native-paper';
 
 import { useBookshelf } from '../../../src/contexts/bookshelf';
-import { getBookDetail } from '../../../src/services/books';
+import { getLocalBookDetail } from '../../../src/services/localBooks';
 import type { BookDetail } from '../../../src/types/book';
 
 export default function BookDetailScreen() {
-  const { source, bookId, sources } = useLocalSearchParams<{
+  const { source, bookId } = useLocalSearchParams<{
     source: string;
     bookId: string;
-    sources?: string;
   }>();
   const [book, setBook] = useState<BookDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -32,18 +31,18 @@ export default function BookDetailScreen() {
   useEffect(() => {
     async function loadBook() {
       try {
-        setBook(await getBookDetail(source, bookId));
+        setBook(await getLocalBookDetail(bookId));
       } catch (requestError) {
         setError(
           requestError instanceof Error
             ? requestError.message
-            : '书籍详情获取失败。',
+            : '本地书籍读取失败。',
         );
       }
     }
 
     void loadBook();
-  }, [bookId, source]);
+  }, [bookId]);
 
   return (
     <View style={styles.screen}>
@@ -74,16 +73,6 @@ export default function BookDetailScreen() {
 
             <View style={styles.sourceRow}>
               <Text variant="bodyLarge">来源：{book.source.source_name}</Text>
-              <Button
-                mode="text"
-                onPress={() =>
-                  router.push({
-                    pathname: '/book/[source]/[bookId]/sources',
-                    params: { source, bookId, sources: sources ?? '[]' },
-                  })
-                }>
-                切换
-              </Button>
             </View>
 
             <View style={styles.chapterRow}>
@@ -94,8 +83,8 @@ export default function BookDetailScreen() {
                 mode="contained-tonal"
                 onPress={() =>
                   router.push({
-                    pathname: '/book/[source]/[bookId]/chapters',
-                  params: { source, bookId, sources: sources ?? '[]' },
+                  pathname: '/book/[source]/[bookId]/chapters',
+                  params: { source, bookId },
                   })
                 }>
                 查看目录
@@ -137,7 +126,6 @@ export default function BookDetailScreen() {
                   params: {
                     source,
                     bookId,
-                    sources: sources ?? '[]',
                     ...(savedProgress
                       ? {
                           chapterId: String(savedProgress.chapterId),

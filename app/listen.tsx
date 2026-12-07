@@ -6,6 +6,7 @@ import {
   ScrollView,
   StyleSheet,
   View,
+  type ScrollViewInstance,
 } from 'react-native';
 import {
   ActivityIndicator,
@@ -28,9 +29,7 @@ import { ChapterDirectorySheet } from '../src/components/ChapterDirectorySheet';
 import {
   useListeningPlayer,
 } from '../src/contexts/listening';
-import {
-  getBookChapters,
-} from '../src/services/books';
+import { getLocalBookChapters } from '../src/services/localBooks';
 import type { BookChapter } from '../src/types/book';
 import type { TtsVoice } from '../src/types/tts';
 
@@ -50,10 +49,9 @@ export default function ListenScreen() {
   const [isChapterSheetVisible, setIsChapterSheetVisible] = useState(false);
   const [isChapterListLoading, setIsChapterListLoading] = useState(false);
   const [chapterListError, setChapterListError] = useState<string | null>(null);
-  const [dragProgress, setDragProgress] = useState<number | null>(null);
   const [isPlaybackSpeedSheetVisible, setIsPlaybackSpeedSheetVisible] =
     useState(false);
-  const transcriptRef = useRef<ScrollView>(null);
+  const transcriptRef = useRef<ScrollViewInstance>(null);
   const paragraphOffsetsRef = useRef<number[]>([]);
   const chapterDirectoryKeyRef = useRef<string | null>(null);
   const [transcriptHeight, setTranscriptHeight] = useState(0);
@@ -74,14 +72,15 @@ export default function ListenScreen() {
     updateRoleVoice,
     updateSingleVoice,
     currentIndex,
-    hasCurrentAudio,
+    isLoading,
     isPlaying,
     isRoleAnalysisLoading,
     pause,
     play,
     progress,
-    roleSegments,
+    transcript,
     seekToProgress,
+    setCurrentChapterId,
   } = useListeningPlayer();
   const selectedChapterId = Number(listenTarget?.chapterId);
   const isSelectedChapterLoaded =
@@ -89,12 +88,28 @@ export default function ListenScreen() {
   const isSelectedChapterQueued =
     playingChapter?.chapter_id === selectedChapterId;
   const displayedChapter = isSelectedChapterLoaded ? chapter : null;
-  const displayedProgress = dragProgress ?? progress.value;
-  const displayedTime = displayedProgress * progress.duration;
   const voiceActionLabel =
     narrationMode === 'single'
       ? getVoiceDisplayName(singleVoice, voices)
       : '多音色';
+
+  useEffect(() => {
+    setIsVoicesLoading(true);
+    setVoicesError(null);
+
+    void loadVoices()
+      .catch((error) => {
+        setVoicesError(error.message);
+      })
+      .finally(() => {
+        setIsVoicesLoading(false);
+      });
+  }, [loadVoices]);
+
+  useEffect(() => {
+    if (!listenTarget) return;
+    setCurrentChapterId(Number(listenTarget.chapterId));
+  }, [listenTarget, setCurrentChapterId]);
 
   function changePlaybackRate(rate: number) {
     updatePlaybackRate(rate);
@@ -117,13 +132,13 @@ export default function ListenScreen() {
     () =>
       Array.from(
         new Map(
-          roleSegments.map((segment) => [
+          transcript.map((segment) => [
             segment.speaker,
             { speaker: segment.speaker, gender: segment.gender },
           ]),
         ).values(),
       ),
-    [roleSegments],
+    [transcript],
   );
   async function openVoiceSheet() {
     setIsVoiceSheetVisible(true);
@@ -214,10 +229,7 @@ export default function ListenScreen() {
     setChapterListError(null);
 
     try {
-      const directory = await getBookChapters(
-        listenTarget.source,
-        listenTarget.bookId,
-      );
+      const directory = await getLocalBookChapters(listenTarget.bookId);
       setChapters(directory.items);
       chapterDirectoryKeyRef.current = directoryKey;
     } catch (requestError) {
@@ -277,6 +289,7 @@ export default function ListenScreen() {
         />
 
         <ScrollView
+              scrollEnabled={false}
               contentContainerStyle={styles.content}
               onLayout={(event) =>
                 setTranscriptHeight(event.nativeEvent.layout.height)
@@ -289,13 +302,22 @@ export default function ListenScreen() {
                 </Text>
               ) : !isSelectedChapterLoaded || !isSelectedChapterQueued ? (
                 <ActivityIndicator color="#ffffff" style={styles.feedback} />
-              ) : roleSegments.length > 0 ? (
-                roleSegments.map((segment, index) => (
+              ) : transcript.length > 0 ? (
+                transcript.map((segment, index) => (
                   <Text
                     key={`${displayedChapter?.chapter_id ?? 'loading'}-${index}`}
                     onLayout={(event) => {
                       paragraphOffsetsRef.current[index] =
                         event.nativeEvent.layout.y;
+                      if (index === currentIndex && transcriptHeight > 0) {
+                        transcriptRef.current?.scrollTo({
+                          animated: true,
+                          y: Math.max(
+                            0,
+                            event.nativeEvent.layout.y - transcriptHeight / 2,
+                          ),
+                        });
+                      }
                     }}
                     style={[
                       styles.paragraph,
@@ -357,19 +379,16 @@ export default function ListenScreen() {
                     maximumValue={1}
                     minimumTrackTintColor="#ffffff"
                     minimumValue={0}
-                    onSlidingComplete={async (value) => {
-                      await seekToProgress(value);
-                      setDragProgress(null);
+                    onSlidingComplete={(value) => {
+                      void seekToProgress(value);
                     }}
-                    onSlidingStart={setDragProgress}
-                    onValueChange={setDragProgress}
                     style={styles.progressSlider}
                     thumbTintColor="#ffffff"
-                    value={displayedProgress}
+                    value={progress.value}
                   />
                   <View style={styles.timelineTimes}>
                     <Text style={styles.timeText}>
-                      {formatTime(displayedTime)}
+                      {formatTime(progress.currentTime)}
                     </Text>
                     <Text style={styles.timeText}>
                       {formatTime(progress.duration)}
@@ -381,6 +400,7 @@ export default function ListenScreen() {
               <View style={styles.controlRow}>
                 <IconButton
                   icon="rewind-15"
+                  size={16}
                   iconColor="#ffffff"
                   onPress={() => seekBy(-15)}
                 />
@@ -392,7 +412,7 @@ export default function ListenScreen() {
                 <IconButton
                   icon={isPlaying ? 'pause' : 'play'}
                   iconColor="#68413f"
-                  loading={isPlaying && !hasCurrentAudio}
+                  loading={isLoading}
                   mode="contained"
                   onPress={isPlaying ? pause : play}
                 />
@@ -403,6 +423,7 @@ export default function ListenScreen() {
                 />
                 <IconButton
                   icon="fast-forward-15"
+                  size={16}
                   iconColor="#ffffff"
                   onPress={() => seekBy(15)}
                 />

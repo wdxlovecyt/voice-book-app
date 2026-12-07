@@ -77,7 +77,7 @@ export default function TabLayout() {
   const hasListeningCover = Boolean(book?.cover);
 
   return (
-    <Tabs initialRouteName="bookshelf" screenOptions={{ headerShown: false }}>
+    <Tabs screenOptions={{ headerShown: false }}>
       <Tabs.Screen
         name="bookshelf"
         options={{
@@ -109,13 +109,13 @@ export default function TabLayout() {
         }}
       />
       <Tabs.Screen
-        name="index"
+        name="profile"
         options={{
-          title: '书城',
+          title: '我的',
           tabBarIcon: ({ color, size }) => (
             <MaterialDesignIcons
               color={color}
-              name="storefront-outline"
+              name="account-circle-outline"
               size={size}
             />
           ),

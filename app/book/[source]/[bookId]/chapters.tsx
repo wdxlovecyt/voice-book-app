@@ -10,25 +10,18 @@ import {
 } from 'react-native-paper';
 
 import { useBookshelf } from '../../../../src/contexts/bookshelf';
-import {
-  getBookChapters,
-  getCachedBookChapterIds,
-} from '../../../../src/services/books';
+import { getLocalBookChapters } from '../../../../src/services/localBooks';
 import type { BookChapter } from '../../../../src/types/book';
 
 const CHAPTER_ITEM_HEIGHT = 56;
 
 export default function ChaptersScreen() {
-  const { source, bookId, sources, currentChapterId } = useLocalSearchParams<{
+  const { source, bookId, currentChapterId } = useLocalSearchParams<{
     source: string;
     bookId: string;
-    sources?: string;
     currentChapterId?: string;
   }>();
   const [chapters, setChapters] = useState<BookChapter[]>([]);
-  const [cachedChapterIds, setCachedChapterIds] = useState<Set<number>>(
-    () => new Set(),
-  );
   const [error, setError] = useState<string | null>(null);
   const [isDescending, setIsDescending] = useState(false);
   const [searchKeyword, setSearchKeyword] = useState('');
@@ -54,7 +47,7 @@ export default function ChaptersScreen() {
   useEffect(() => {
     async function loadChapters() {
       try {
-        const data = await getBookChapters(source, bookId);
+        const data = await getLocalBookChapters(bookId);
         setChapters(data.items);
       } catch (requestError) {
         setError(
@@ -64,11 +57,7 @@ export default function ChaptersScreen() {
     }
 
     void loadChapters();
-  }, [bookId, source]);
-
-  useEffect(() => {
-    setCachedChapterIds(getCachedBookChapterIds(source, bookId));
-  }, [bookId, source]);
+  }, [bookId]);
 
   return (
     <View style={styles.screen}>
@@ -119,26 +108,16 @@ export default function ChaptersScreen() {
                     source,
                     bookId,
                     chapterId: String(item.chapter_id),
-                    sources: sources ?? '[]',
                   },
                 })
               }
               style={styles.chapterItem}
-              right={() =>
-                cachedChapterIds.has(item.chapter_id) ? (
-                  <Text style={styles.cachedLabel} variant="labelSmall">
-                    已缓存
-                  </Text>
-                ) : null
-              }
               title={item.title}
               titleNumberOfLines={1}
               titleStyle={[
                 item.chapter_id === currentReadingChapterId
                   ? styles.readingChapter
-                  : !cachedChapterIds.has(item.chapter_id)
-                    ? styles.dimmedChapter
-                    : undefined,
+                  : undefined,
               ]}
             />
           )}
@@ -153,11 +132,5 @@ const styles = StyleSheet.create({
   searchBar: { margin: 12 },
   feedback: { alignSelf: 'center', marginTop: 24 },
   chapterItem: { height: CHAPTER_ITEM_HEIGHT },
-  cachedLabel: {
-    alignSelf: 'center',
-    color: '#757575',
-    marginRight: 16,
-  },
-  dimmedChapter: { color: '#9e9e9e' },
   readingChapter: { color: '#2196f3' },
 });

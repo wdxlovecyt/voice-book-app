@@ -3,7 +3,7 @@ import { Directory, File, Paths } from 'expo-file-system';
 import type {
   BookChapter,
   BookChapterContent,
-  BookChapterListResponse,
+  BookChapterDirectory,
   BookDetail,
 } from '../types/book';
 import { splitLocalBook } from './localBookParser';
@@ -77,29 +77,22 @@ export function isLocalBook(source: string) {
   return source === LOCAL_BOOK_SOURCE;
 }
 
+export function deleteLocalBook(bookId: string) {
+  const directory = getBookDirectory(bookId);
+  if (directory.exists) {
+    directory.delete();
+  }
+}
+
 export async function getLocalBookDetail(bookId: string): Promise<BookDetail> {
   return readIndex(bookId).book;
 }
 
 export async function getLocalBookChapters(
   bookId: string,
-): Promise<BookChapterListResponse['data']> {
+): Promise<BookChapterDirectory> {
   const { items } = readIndex(bookId);
   return { source: getSource(bookId), total: items.length, items };
-}
-
-export function getLocalBookChapterIds(bookId: string): Set<number> {
-  try {
-    const index = readIndex(bookId);
-    const available = new Set(
-      getBookDirectory(bookId).list()
-        .filter((entry) => entry instanceof File && /^\d+\.txt$/.test(entry.name))
-        .map((entry) => Number(entry.name.replace(/\.txt$/, ''))),
-    );
-    return new Set(index.items.map((item) => item.chapter_id).filter((id) => available.has(id)));
-  } catch {
-    return new Set();
-  }
 }
 
 export async function getLocalBookChapter(
@@ -118,6 +111,7 @@ export async function getLocalBookChapter(
     source: getSource(bookId),
     ...chapter,
     content: await file.text(),
+    originSegments: [],
     total_chapters: items.length,
   };
 }

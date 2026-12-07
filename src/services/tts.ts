@@ -1,8 +1,15 @@
 import { File, Paths } from 'expo-file-system';
 
 import type { TtsRequest, TtsVoice } from '../types/tts';
+import {
+  deleteAudioFile,
+  protectAudioFile,
+  releaseAudioFile,
+} from './audioCache';
 
 const API_BASE_URL = 'https://huangwu.xin';
+const MAX_TTS_ATTEMPTS = 3;
+const TTS_RETRY_DELAY_MS = 500;
 
 export type TtsAudio = {
   duration: number;
@@ -11,14 +18,7 @@ export type TtsAudio = {
 };
 
 export function deleteTtsAudio(audio: Pick<TtsAudio, 'uri'>) {
-  try {
-    const file = new File(audio.uri);
-    if (file.exists) {
-      file.delete();
-    }
-  } catch {
-    // 缓存文件已经不存在时无需影响播放。
-  }
+  deleteAudioFile(audio.uri);
 }
 
 const MPEG1_LAYER3_BITRATES = [
@@ -132,29 +132,60 @@ export async function listTtsVoices(): Promise<TtsVoice[]> {
 
 export async function synthesizeSpeech(
   request: TtsRequest,
-): Promise<TtsAudio> {
-  const response = await fetch(`${API_BASE_URL}/api/v1/tts`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(request),
-  });
+): Promise<TtsAudio | null> {
+  let bytes: Uint8Array | undefined;
 
-  if (!response.ok) {
-    throw new Error(`TTS request failed with status ${response.status}.`);
+  for (let attempt = 1; attempt <= MAX_TTS_ATTEMPTS; attempt += 1) {
+    try {
+      const response = await fetch(`${API_BASE_URL}/api/v1/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(request),
+      });
+
+      if (response.status === 422) return null;
+
+      if (response.ok) {
+        if (!response.headers.get('content-type')?.includes('audio/mpeg')) {
+          return null;
+        }
+
+        bytes = new Uint8Array(await response.arrayBuffer());
+        break;
+      }
+
+      const canRetry =
+        response.status === 408 ||
+        response.status === 429 ||
+        response.status >= 500;
+
+      if (!canRetry || attempt === MAX_TTS_ATTEMPTS) return null;
+    } catch {
+      if (attempt === MAX_TTS_ATTEMPTS) return null;
+    }
+
+    await new Promise((resolve) =>
+      setTimeout(resolve, TTS_RETRY_DELAY_MS * 2 ** (attempt - 1)),
+    );
   }
 
-  if (!response.headers.get('content-type')?.includes('audio/mpeg')) {
-    throw new Error('TTS service did not return MP3 audio.');
-  }
+  if (!bytes) return null;
 
-  const bytes = new Uint8Array(await response.arrayBuffer());
   const file = new File(
-    Paths.cache,
+    Paths.document,
+    'speech',
     `speech-${Date.now()}-${Math.random().toString(36).slice(2)}.mp3`,
   );
 
-  file.create();
-  file.write(bytes);
+  protectAudioFile(file.uri);
+  try {
+    file.create({ intermediates: true });
+    await file.write(bytes);
+  } catch (error) {
+    releaseAudioFile(file.uri);
+    deleteAudioFile(file.uri);
+    throw error;
+  }
 
   return {
     duration: getMp3Duration(bytes),

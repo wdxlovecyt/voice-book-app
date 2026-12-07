@@ -1,18 +1,16 @@
 import { useEffect, useState } from 'react';
 
-import { getBookChapter } from '../services/books';
+import { getLocalBookChapter } from '../services/localBooks';
 import type { BookChapterContent } from '../types/book';
 
 type ReaderChaptersOptions = {
   bookId: string;
   initialChapterId?: string;
-  source: string;
 };
 
 export function useReaderChapters({
   bookId,
   initialChapterId,
-  source,
 }: ReaderChaptersOptions) {
   const [currentChapterId, setCurrentChapterId] = useState(() =>
     Math.max(1, Number(initialChapterId) || 1),
@@ -28,10 +26,9 @@ export function useReaderChapters({
       setError(null);
 
       try {
-        const currentChapter = await getBookChapter(
-          source,
+        const currentChapter = await getLocalBookChapter(
           bookId,
-          String(currentChapterId),
+          currentChapterId,
         );
         if (!isCurrentRequest) {
           return;
@@ -50,7 +47,7 @@ export function useReaderChapters({
         );
         void Promise.all(
           adjacentIds.map((chapterId) =>
-            getBookChapter(source, bookId, String(chapterId)),
+            getLocalBookChapter(bookId, chapterId),
           ),
         )
           .then((adjacentChapters) => {
@@ -83,7 +80,7 @@ export function useReaderChapters({
     return () => {
       isCurrentRequest = false;
     };
-  }, [bookId, currentChapterId, source]);
+  }, [bookId, currentChapterId]);
 
   function followChapter(nextChapterId: number) {
     setCurrentChapterId(nextChapterId);

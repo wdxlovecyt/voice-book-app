@@ -2,19 +2,18 @@ import { useEffect, useState } from 'react';
 import { router, useLocalSearchParams } from 'expo-router';
 import Slider from '@react-native-community/slider';
 import {
-  FlatList,
+  Platform,
   Pressable,
-  ScrollView,
   StatusBar,
   StyleSheet,
+  UIManager,
   useWindowDimensions,
   View,
 } from 'react-native';
 import Animated, {
-  SlideInDown,
-  SlideInUp,
-  SlideOutDown,
-  SlideOutUp,
+  useAnimatedStyle,
+  useDerivedValue,
+  withSpring,
 } from 'react-native-reanimated';
 import {
   ActivityIndicator,
@@ -33,61 +32,73 @@ import {
 
 import { useBookshelf } from '../../../../src/contexts/bookshelf';
 import { useListeningPlayer } from '../../../../src/contexts/listening';
+import { CoverReader } from '../../../../src/components/reader/CoverReader';
+import { ScrollReader } from '../../../../src/components/reader/ScrollReader';
+import { SlideReader } from '../../../../src/components/reader/SlideReader';
+import { SimulationReader } from '../../../../src/components/reader/SimulationReader';
+import { useCoverReader } from '../../../../src/hooks/useCoverReader';
 import { useReaderChapters } from '../../../../src/hooks/useReaderChapters';
-import {
-  type ReaderPage,
-  useSlideReader,
-} from '../../../../src/hooks/useSlideReader';
+import { useSlideReader } from '../../../../src/hooks/useSlideReader';
+import { useSimulationReader } from '../../../../src/hooks/useSimulationReader';
 import { useScrollReader } from '../../../../src/hooks/useScrollReader';
 import {
+  getReaderBackground,
   getReaderBrightness,
   getReaderEyeCare,
   getReaderFontSize,
+  getReaderSpacing,
   getReaderTurnMode,
+  saveReaderBackground,
   saveReaderBrightness,
   saveReaderEyeCare,
   saveReaderFontSize,
+  saveReaderSpacing,
   saveReaderTurnMode,
+  type ReaderBackground,
+  type ReaderSpacing,
   type ReaderTurnMode,
 } from '../../../../src/services/readerPreferences';
 
 const READER_BACKGROUND_COLOR = '#ffffff';
 const NIGHT_READER_BACKGROUND_COLOR = '#1c1b1f';
-
-function SlidePageContent({
-  fontSize,
-  page,
-}: {
-  fontSize: number;
-  page: ReaderPage;
-}) {
-  return (
-    <>
-      {page.isFirstPage ? (
-        <Text variant="headlineSmall">{page.chapter.title}</Text>
-      ) : null}
-      <View>
-        {page.content
-          .split(/\n+/)
-          .filter(Boolean)
-          .map((paragraph, index) => (
-            <Text
-              key={`${page.id}-${index}`}
-              style={[
-                styles.paragraph,
-                {
-                  fontSize,
-                  lineHeight: fontSize + 14,
-                },
-              ]}
-              variant="bodyLarge">
-              {`　　${paragraph}`}
-            </Text>
-          ))}
-      </View>
-    </>
-  );
-}
+const READER_BACKGROUND_COLORS: Record<ReaderBackground, string> = {
+  green: '#e5efdf',
+  night: NIGHT_READER_BACKGROUND_COLOR,
+  sepia: '#f4e4c9',
+  warm: '#fbf6ea',
+  white: READER_BACKGROUND_COLOR,
+};
+const READER_BACKGROUND_OPTIONS: Array<{
+  color: string;
+  label: string;
+  value: ReaderBackground;
+}> = [
+  { color: '#ffffff', label: '白色', value: 'white' },
+  { color: '#f4e4c9', label: '米黄', value: 'sepia' },
+  { color: '#e5efdf', label: '浅绿', value: 'green' },
+  { color: '#fbf6ea', label: '暖白', value: 'warm' },
+  { color: '#1c1b1f', label: '黑夜', value: 'night' },
+];
+const READER_SPACING_PRESETS: Record<
+  Exclude<ReaderSpacing, 'custom'>,
+  { lineSpacing: number; paragraphSpacing: number }
+> = {
+  small: { lineSpacing: 10, paragraphSpacing: 18 },
+  medium: { lineSpacing: 14, paragraphSpacing: 28 },
+  large: { lineSpacing: 18, paragraphSpacing: 36 },
+};
+const READER_SPACING_OPTIONS: Array<{
+  label: string;
+  value: ReaderSpacing;
+}> = [
+  { label: '小', value: 'small' },
+  { label: '中', value: 'medium' },
+  { label: '大', value: 'large' },
+  { label: '自定义', value: 'custom' },
+];
+const simulationAvailable =
+  Platform.OS === 'android' &&
+  UIManager.getViewManagerConfig('BookPageView') !== null;
 
 export default function ReaderScreen() {
   const {
@@ -96,7 +107,6 @@ export default function ReaderScreen() {
     chapterId: initialChapterId,
     initialOffset,
     initialProgressUnit,
-    sources,
   } =
     useLocalSearchParams<{
       source: string;
@@ -104,28 +114,47 @@ export default function ReaderScreen() {
       chapterId?: string;
       initialOffset?: string;
       initialProgressUnit?: 'pixel' | 'ratio';
-      sources?: string;
     }>();
   const [showControls, setShowControls] = useState(false);
+  const controlsProgress = useDerivedValue(() =>
+    withSpring(
+      showControls ? 1 : 0,
+      showControls
+        ? { damping: 22, stiffness: 180, mass: 0.8 }
+        : { damping: 24, stiffness: 220, mass: 0.7 },
+    ),
+  );
+  const topControlsStyle = useAnimatedStyle(() => ({
+    transform: [{ translateY: `${(controlsProgress.value - 1) * 100}%` }],
+  }));
+  const bottomControlsStyle = useAnimatedStyle(() => ({
+    transform: [{ translateY: `${(1 - controlsProgress.value) * 100}%` }],
+  }));
   const [showSettings, setShowSettings] = useState(false);
   const [eyeCare, setEyeCare] = useState(false);
   const [brightness, setBrightness] = useState(1);
-  const [nightMode, setNightMode] = useState(false);
+  const [readerBackground, setReaderBackground] =
+    useState<ReaderBackground>('white');
   const [moreVisible, setMoreVisible] = useState(false);
   const [turnMode, setTurnMode] = useState<ReaderTurnMode>('scroll');
   const [fontSize, setFontSize] = useState(16);
+  const [spacingMode, setSpacingMode] =
+    useState<ReaderSpacing>('medium');
+  const [lineSpacing, setLineSpacing] = useState(14);
+  const [paragraphSpacing, setParagraphSpacing] = useState(28);
   const [listeningStart, setListeningStart] = useState({
     chapterId: Math.max(1, Number(initialChapterId) || 1),
     offset: 0,
   });
-  const { removeBook, updateReadingProgress } = useBookshelf();
+  const { updateReadingProgress } = useBookshelf();
   const { setFloatingPlayerVisible, startListening } = useListeningPlayer();
   const { height: windowHeight, width: windowWidth } = useWindowDimensions();
-  const readerBackgroundColor = nightMode
-    ? NIGHT_READER_BACKGROUND_COLOR
+  const isNightMode = readerBackground === 'night';
+  const readerBackgroundColor = isNightMode
+    ? READER_BACKGROUND_COLORS.night
     : eyeCare
       ? '#f6f0dc'
-      : READER_BACKGROUND_COLOR;
+      : READER_BACKGROUND_COLORS[readerBackground];
 
   useEffect(() => {
     setFloatingPlayerVisible(showControls);
@@ -135,16 +164,33 @@ export default function ReaderScreen() {
 
   useEffect(() => {
     void Promise.all([
+      getReaderBackground(),
       getReaderBrightness(),
       getReaderEyeCare(),
       getReaderFontSize(),
+      getReaderSpacing(),
       getReaderTurnMode(),
     ]).then(
-      ([savedBrightness, savedEyeCare, savedFontSize, savedTurnMode]) => {
+      ([
+        savedBackground,
+        savedBrightness,
+        savedEyeCare,
+        savedFontSize,
+        savedSpacing,
+        savedTurnMode,
+      ]) => {
+        setReaderBackground(savedBackground);
         setBrightness(savedBrightness);
         setEyeCare(savedEyeCare);
         setFontSize(savedFontSize);
-        setTurnMode(savedTurnMode);
+        setSpacingMode(savedSpacing.mode);
+        setLineSpacing(savedSpacing.lineSpacing);
+        setParagraphSpacing(savedSpacing.paragraphSpacing);
+        setTurnMode(
+          savedTurnMode === 'simulation' && !simulationAvailable
+            ? 'scroll'
+            : savedTurnMode,
+        );
       },
     );
   }, []);
@@ -152,7 +198,6 @@ export default function ReaderScreen() {
   const readerChapters = useReaderChapters({
     bookId,
     initialChapterId,
-    source,
   });
   const { chapter, chapters, currentChapterId, error } = readerChapters;
 
@@ -168,6 +213,8 @@ export default function ReaderScreen() {
     chapters,
     currentChapterId,
     followChapter: readerChapters.followChapter,
+    initialOffset,
+    initialProgressUnit,
     onProgress: (chapterId, progress) => {
       updateReadingProgress(source, bookId, chapterId, progress);
       setListeningStart({ chapterId, offset: progress });
@@ -180,20 +227,53 @@ export default function ReaderScreen() {
     chapters,
     currentChapterId,
     followChapter: readerChapters.followChapter,
-    fontSize,
     initialOffset,
     initialProgressUnit,
     onProgress: (chapterId, progress) => {
       updateReadingProgress(source, bookId, chapterId, progress);
       setListeningStart({ chapterId, offset: progress });
     },
+    pageStyleKey: `${fontSize}-${lineSpacing}-${paragraphSpacing}`,
     replaceChapter: readerChapters.replaceChapter,
     windowWidth,
+  });
+  const coverReader = useCoverReader({
+    chapter: turnMode === 'cover' ? chapter : null,
+    chapters: turnMode === 'cover' ? chapters : [],
+    currentChapterId,
+    followChapter: readerChapters.followChapter,
+    initialOffset,
+    initialProgressUnit,
+    onProgress: (chapterId, progress) => {
+      updateReadingProgress(source, bookId, chapterId, progress);
+      setListeningStart({ chapterId, offset: progress });
+    },
+    pageStyleKey: `${fontSize}-${lineSpacing}-${paragraphSpacing}`,
+    replaceChapter: readerChapters.replaceChapter,
+    windowWidth,
+  });
+  const simulationReader = useSimulationReader({
+    chapter: turnMode === 'simulation' ? chapter : null,
+    chapters: turnMode === 'simulation' ? chapters : [],
+    currentChapterId,
+    followChapter: readerChapters.followChapter,
+    initialOffset,
+    initialProgressUnit,
+    onProgress: (chapterId, progress) => {
+      updateReadingProgress(source, bookId, chapterId, progress);
+      setListeningStart({ chapterId, offset: progress });
+    },
+    pageStyleKey: `${fontSize}-${lineSpacing}-${paragraphSpacing}`,
+    replaceChapter: readerChapters.replaceChapter,
   });
   const jumpToChapter =
     turnMode === 'scroll'
       ? scrollReader.jumpToChapter
-      : slideReader.jumpToChapter;
+      : turnMode === 'slide'
+        ? slideReader.jumpToChapter
+        : turnMode === 'simulation'
+          ? simulationReader.jumpToChapter
+          : coverReader.jumpToChapter;
   const displayedChapter =
     turnMode === 'scroll'
       ? scrollReader.visibleChapter ?? chapter
@@ -219,14 +299,35 @@ export default function ReaderScreen() {
     void saveReaderEyeCare(enabled);
   }
 
+  function updateReaderBackground(background: ReaderBackground) {
+    setReaderBackground(background);
+    void saveReaderBackground(background);
+  }
+
+  function updateReaderSpacing(mode: ReaderSpacing) {
+    const preset =
+      mode === 'custom' ? null : READER_SPACING_PRESETS[mode];
+    const nextLineSpacing = preset?.lineSpacing ?? lineSpacing;
+    const nextParagraphSpacing =
+      preset?.paragraphSpacing ?? paragraphSpacing;
+
+    setSpacingMode(mode);
+    setLineSpacing(nextLineSpacing);
+    setParagraphSpacing(nextParagraphSpacing);
+    void saveReaderSpacing({
+      lineSpacing: nextLineSpacing,
+      mode,
+      paragraphSpacing: nextParagraphSpacing,
+    });
+  }
+
 
   return (
-    <PaperProvider theme={nightMode ? MD3DarkTheme : MD3LightTheme}>
+    <PaperProvider theme={isNightMode ? MD3DarkTheme : MD3LightTheme}>
       <View
         style={[styles.screen, { backgroundColor: readerBackgroundColor }]}>
       <StatusBar
         animated
-        backgroundColor={readerBackgroundColor}
         hidden
       />
 
@@ -235,18 +336,6 @@ export default function ReaderScreen() {
           styles.readerContent,
           { backgroundColor: readerBackgroundColor },
         ]}>
-        {chapter ? (
-          <View
-            style={[
-              styles.chapterStatus,
-              { backgroundColor: readerBackgroundColor },
-            ]}>
-            <Text numberOfLines={1} style={styles.chapterStatusTitle}>
-              {displayedChapter?.title}
-            </Text>
-          </View>
-        ) : null}
-
         {!chapter && !error ? (
           <View style={styles.loading}>
             <ActivityIndicator />
@@ -256,108 +345,63 @@ export default function ReaderScreen() {
         ) : chapter ? (
           <>
             {turnMode === 'scroll' ? (
-              <ScrollView
-                contentContainerStyle={styles.content}
-                key={`scroll-${scrollReader.contentKey}`}
-                maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
-                onLayout={scrollReader.onViewportLayout}
-                onMomentumScrollEnd={(event) =>
-                  scrollReader.handleScroll(event, true)
-                }
-                onScroll={scrollReader.handleScroll}
-                onScrollEndDrag={(event) =>
-                  scrollReader.handleScroll(event, true)
-                }
-                ref={scrollReader.scrollViewRef}
-                scrollEventThrottle={100}>
-                {chapters.map((item) => (
-                  <Pressable
-                    key={item.chapter_id}
-                    onLayout={(event) =>
-                      scrollReader.onChapterLayout(item.chapter_id, event)
-                    }
-                    onPress={() => {
-                      setShowControls((visible) => !visible);
-                      setShowSettings(false);
-                    }}
-                    style={styles.tapArea}>
-                    <Text variant="headlineSmall">{item.title}</Text>
-                    <View>
-                      {item.content
-                        .split(/\n+/)
-                        .filter(Boolean)
-                        .map((paragraph, index) => (
-                          <Text
-                            key={`${item.chapter_id}-${index}`}
-                            style={[
-                              styles.paragraph,
-                              {
-                                fontSize,
-                                lineHeight: fontSize + 14,
-                              },
-                            ]}
-                            variant="bodyLarge">
-                            {`　　${paragraph}`}
-                          </Text>
-                        ))}
-                    </View>
-                  </Pressable>
-                ))}
-              </ScrollView>
+              <ScrollReader
+                chapter={chapter}
+                chapters={chapters}
+                fontSize={fontSize}
+                lineSpacing={lineSpacing}
+                onPress={() => {
+                  console.info('[ReaderMenu] press', turnMode, Date.now());
+                  setShowControls((visible) => !visible);
+                  setShowSettings(false);
+                }}
+                paragraphSpacing={paragraphSpacing}
+                reader={scrollReader}
+              />
+            ) : turnMode === 'slide' ? (
+              <SlideReader
+                fontSize={fontSize}
+                lineSpacing={lineSpacing}
+                onPress={() => {
+                  console.info('[ReaderMenu] press', turnMode, Date.now());
+                  setShowControls((visible) => !visible);
+                  setShowSettings(false);
+                }}
+                paragraphSpacing={paragraphSpacing}
+                reader={slideReader}
+                renderKey={`slide-${currentChapterId}-${fontSize}-${lineSpacing}-${paragraphSpacing}-${windowWidth}-${windowHeight}`}
+                windowWidth={windowWidth}
+              />
+            ) : turnMode === 'simulation' ? (
+              <SimulationReader
+                backgroundColor={readerBackgroundColor}
+                fontSize={fontSize}
+                lineSpacing={lineSpacing}
+                onPress={() => {
+                  console.info('[ReaderMenu] press', turnMode, Date.now());
+                  setShowControls((visible) => !visible);
+                  setShowSettings(false);
+                }}
+                pageTextColor={isNightMode ? '#f4f4f5' : '#262626'}
+                paragraphSpacing={paragraphSpacing}
+                reader={simulationReader}
+                windowWidth={windowWidth}
+              />
             ) : (
-              <View
-                onLayout={({ nativeEvent }) =>
-                  slideReader.onViewportLayout(nativeEvent.layout.height)
-                }
-                style={styles.slideViewport}>
-                {slideReader.measurements.map(({ page, resolve }) => (
-                  <View
-                    key={`${page.id}-${page.content.length}`}
-                    onLayout={({ nativeEvent }) =>
-                      resolve(page.id, nativeEvent.layout.height)
-                    }
-                    pointerEvents="none"
-                    style={[styles.pageMeasurer, { width: windowWidth }]}>
-                    <View style={styles.slidePage}>
-                      <SlidePageContent fontSize={fontSize} page={page} />
-                    </View>
-                  </View>
-                ))}
-                {!slideReader.hasInitialSlidePage ? (
-                  <View style={styles.loading}>
-                    <ActivityIndicator />
-                  </View>
-                ) : (
-                  <FlatList
-                    data={slideReader.slidePages}
-                    getItemLayout={(_, index) => ({
-                      index,
-                      length: windowWidth,
-                      offset: windowWidth * index,
-                    })}
-                    horizontal
-                    initialNumToRender={3}
-                    initialScrollIndex={slideReader.initialSlidePageIndex}
-                    key={`slide-${currentChapterId}-${fontSize}-${windowWidth}-${windowHeight}`}
-                    keyExtractor={(item) => item.id}
-                    maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
-                    onMomentumScrollEnd={slideReader.handleSlidePageChange}
-                    pagingEnabled
-                    renderItem={({ item }) => (
-                      <Pressable
-                        onPress={() => {
-                          setShowControls((visible) => !visible);
-                          setShowSettings(false);
-                        }}
-                        style={[styles.slidePage, { width: windowWidth }]}>
-                        <SlidePageContent fontSize={fontSize} page={item} />
-                      </Pressable>
-                    )}
-                    showsHorizontalScrollIndicator={false}
-                    windowSize={3}
-                  />
-                )}
-              </View>
+              <CoverReader
+                backgroundColor={readerBackgroundColor}
+                fontSize={fontSize}
+                lineSpacing={lineSpacing}
+                onPress={() => {
+                  console.info('[ReaderMenu] press', turnMode, Date.now());
+                  setShowControls((visible) => !visible);
+                  setShowSettings(false);
+                }}
+                paragraphSpacing={paragraphSpacing}
+                reader={coverReader}
+                renderKey={`cover-${currentChapterId}-${fontSize}-${lineSpacing}-${paragraphSpacing}-${windowWidth}-${windowHeight}`}
+                windowWidth={windowWidth}
+              />
             )}
 
           <View
@@ -368,13 +412,13 @@ export default function ReaderScreen() {
             ]}
           />
 
-          {showControls ? (
             <Animated.View
-              entering={SlideInDown.springify().damping(22).stiffness(180).mass(0.8)}
-              exiting={SlideOutDown.springify().damping(24).stiffness(220).mass(0.7)}
+              pointerEvents={showControls ? 'auto' : 'none'}
+              importantForAccessibility={showControls ? 'auto' : 'no-hide-descendants'}
               style={[
                 styles.navigation,
                 { backgroundColor: readerBackgroundColor },
+                bottomControlsStyle,
               ]}>
               {showSettings ? (
                 <View style={styles.settingsPanel}>
@@ -402,27 +446,131 @@ export default function ReaderScreen() {
                     <Text style={styles.settingLabel}>字号</Text>
                     <IconButton
                       icon="format-font-size-decrease"
+                      iconColor="#332e25"
                       mode="contained-tonal"
                       onPress={() => updateFontSize(-1)}
+                      size={22}
+                      style={styles.fontSizeButton}
                     />
-                    <Text>{fontSize}</Text>
+                    <Text style={styles.fontSizeValue}>{fontSize}</Text>
                     <IconButton
                       icon="format-font-size-increase"
+                      iconColor="#332e25"
                       mode="contained-tonal"
                       onPress={() => updateFontSize(1)}
+                      size={22}
+                      style={styles.fontSizeButton}
                     />
+                  </View>
+                  <View style={styles.settingsRow}>
+                    <Text style={styles.settingLabel}>背景</Text>
+                    <View style={styles.backgroundOptions}>
+                      {READER_BACKGROUND_OPTIONS.map((option) => (
+                        <Pressable
+                          accessibilityLabel={option.label}
+                          accessibilityRole="button"
+                          accessibilityState={{
+                            selected: readerBackground === option.value,
+                          }}
+                          key={option.value}
+                          onPress={() =>
+                            updateReaderBackground(option.value)
+                          }
+                          style={[
+                            styles.backgroundOption,
+                            { backgroundColor: option.color },
+                            readerBackground === option.value
+                              ? styles.backgroundOptionSelected
+                              : null,
+                          ]}
+                        />
+                      ))}
+                    </View>
                   </View>
                   <View style={styles.settingsRow}>
                     <Text style={styles.settingLabel}>翻页</Text>
                     <SegmentedButtons<ReaderTurnMode>
                       buttons={[
                         { label: '上下', value: 'scroll' },
+                        { label: '覆盖', value: 'cover' },
                         { label: '平移', value: 'slide' },
+                        ...(simulationAvailable
+                          ? [{ label: '仿真', value: 'simulation' as const }]
+                          : []),
                       ]}
+                      density="small"
                       onValueChange={updateTurnMode}
                       style={styles.turnModeSelector}
                       value={turnMode}
                     />
+                  </View>
+                  <View style={styles.spacingSettings}>
+                    <View style={styles.settingsRow}>
+                      <Text style={styles.spacingSettingLabel}>
+                        行段间距
+                      </Text>
+                      <SegmentedButtons<ReaderSpacing>
+                        buttons={READER_SPACING_OPTIONS.map((option) => ({
+                          ...option,
+                          labelStyle: styles.spacingOptionLabel,
+                          style: styles.spacingOption,
+                        }))}
+                        density="small"
+                        onValueChange={updateReaderSpacing}
+                        style={styles.spacingSelector}
+                        value={spacingMode}
+                      />
+                    </View>
+                    {spacingMode === 'custom' ? (
+                      <View style={styles.customSpacingControls}>
+                        <View style={styles.customSpacingRow}>
+                          <Text style={styles.customSpacingLabel}>
+                            行距
+                          </Text>
+                          <Slider
+                            maximumValue={28}
+                            minimumValue={8}
+                            onValueChange={setLineSpacing}
+                            onSlidingComplete={(value) =>
+                              void saveReaderSpacing({
+                                lineSpacing: value,
+                                mode: 'custom',
+                                paragraphSpacing,
+                              })
+                            }
+                            step={1}
+                            style={styles.customSpacingSlider}
+                            value={lineSpacing}
+                          />
+                          <Text style={styles.customSpacingValue}>
+                            {lineSpacing}
+                          </Text>
+                        </View>
+                        <View style={styles.customSpacingRow}>
+                          <Text style={styles.customSpacingLabel}>
+                            段距
+                          </Text>
+                          <Slider
+                            maximumValue={48}
+                            minimumValue={8}
+                            onValueChange={setParagraphSpacing}
+                            onSlidingComplete={(value) =>
+                              void saveReaderSpacing({
+                                lineSpacing,
+                                mode: 'custom',
+                                paragraphSpacing: value,
+                              })
+                            }
+                            step={1}
+                            style={styles.customSpacingSlider}
+                            value={paragraphSpacing}
+                          />
+                          <Text style={styles.customSpacingValue}>
+                            {paragraphSpacing}
+                          </Text>
+                        </View>
+                      </View>
+                    ) : null}
                   </View>
                 </View>
               ) : (
@@ -458,7 +606,6 @@ export default function ReaderScreen() {
                         params: {
                           source,
                           bookId,
-                          sources: sources ?? '[]',
                           currentChapterId: String(chapter.chapter_id),
                         },
                       })
@@ -483,18 +630,6 @@ export default function ReaderScreen() {
                 </View>
                 <View style={styles.readerAction}>
                   <IconButton
-                    icon="swap-horizontal"
-                    onPress={() =>
-                      router.push({
-                        pathname: '/book/[source]/[bookId]/sources',
-                        params: { source, bookId, sources: sources ?? '[]' },
-                      })
-                    }
-                  />
-                  <Text variant="bodySmall">切换</Text>
-                </View>
-                <View style={styles.readerAction}>
-                  <IconButton
                     icon="cog-outline"
                     onPress={() => setShowSettings((visible) => !visible)}
                   />
@@ -502,17 +637,16 @@ export default function ReaderScreen() {
                 </View>
               </View>
             </Animated.View>
-          ) : null}
           </>
         ) : null}
       </View>
 
-      {showControls ? (
+      {chapter ? (
         <Animated.View
-          entering={SlideInUp.springify().damping(22).stiffness(180).mass(0.8)}
-          exiting={SlideOutUp.springify().damping(24).stiffness(220).mass(0.7)}
-          style={styles.topPanel}>
-          <Appbar.Header>
+          pointerEvents={showControls ? 'auto' : 'none'}
+          importantForAccessibility={showControls ? 'auto' : 'no-hide-descendants'}
+          style={[styles.topPanel, topControlsStyle]}>
+          <Appbar.Header style={{ backgroundColor: readerBackgroundColor }}>
             <Appbar.Action
               accessibilityLabel="返回"
               icon="chevron-left"
@@ -525,14 +659,11 @@ export default function ReaderScreen() {
               titleStyle={styles.topPanelTitle}
             />
             <Appbar.Action
-              accessibilityLabel={nightMode ? '日间模式' : '夜间模式'}
-              icon={nightMode ? 'white-balance-sunny' : 'weather-night'}
-              onPress={() => setNightMode((enabled) => !enabled)}
-            />
-            <Appbar.Action
-              accessibilityLabel="移出书架"
-              icon="star"
-              onPress={() => removeBook(source, bookId)}
+              accessibilityLabel={isNightMode ? '日间模式' : '夜间模式'}
+              icon={isNightMode ? 'white-balance-sunny' : 'weather-night'}
+              onPress={() =>
+                updateReaderBackground(isNightMode ? 'white' : 'night')
+              }
             />
             <Menu
               anchor={
@@ -550,7 +681,7 @@ export default function ReaderScreen() {
                   setMoreVisible(false);
                   router.push({
                     pathname: '/book/[source]/[bookId]',
-                    params: { source, bookId, sources: sources ?? '[]' },
+                    params: { source, bookId },
                   });
                 }}
                 title="书本详情"
@@ -578,44 +709,6 @@ const styles = StyleSheet.create({
     position: 'absolute',
     right: 0,
     top: 0,
-  },
-  chapterStatus: {
-    alignItems: 'flex-start',
-    backgroundColor: READER_BACKGROUND_COLOR,
-    height: 36,
-    justifyContent: 'center',
-    paddingHorizontal: 16,
-  },
-  chapterStatusTitle: {
-    color: '#8a8a8a',
-    fontSize: 12,
-    lineHeight: 16,
-  },
-  content: {
-    flexGrow: 1,
-    padding: 24,
-  },
-  tapArea: {
-    flexGrow: 1,
-    gap: 24,
-  },
-  slidePage: {
-    gap: 24,
-    padding: 24,
-  },
-  slideViewport: {
-    flex: 1,
-  },
-  pageMeasurer: {
-    left: 0,
-    opacity: 0,
-    position: 'absolute',
-    top: 0,
-  },
-  paragraph: {
-    fontSize: 16,
-    lineHeight: 30,
-    marginBottom: 28,
   },
   navigation: {
     alignItems: 'center',
@@ -647,7 +740,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   settingsPanel: {
-    gap: 8,
+    gap: 24,
     paddingHorizontal: 12,
     width: '100%',
   },
@@ -659,8 +752,71 @@ const styles = StyleSheet.create({
   settingLabel: {
     width: 32,
   },
+  fontSizeButton: {
+    borderRadius: 22,
+    flex: 1,
+    height: 32,
+    margin: 0,
+  },
+  fontSizeValue: {
+    fontSize: 18,
+    minWidth: 40,
+    textAlign: 'center',
+  },
+  backgroundOptions: {
+    flex: 1,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+  },
+  backgroundOption: {
+    borderColor: 'rgba(0, 0, 0, 0.12)',
+    borderRadius: 16,
+    borderWidth: 1,
+    height: 32,
+    width: 32,
+  },
+  backgroundOptionSelected: {
+    borderColor: '#5c4d37',
+    borderWidth: 2,
+  },
   turnModeSelector: {
     flex: 1,
+  },
+  spacingSettings: {
+    gap: 12,
+    width: '100%',
+  },
+  spacingSettingLabel: {
+    width: 64,
+  },
+  spacingSelector: {
+    flex: 1,
+  },
+  spacingOption: {
+    flex: 1,
+    minWidth: 0,
+  },
+  spacingOptionLabel: {
+    fontSize: 12,
+    marginHorizontal: 0,
+  },
+  customSpacingControls: {
+    gap: 12,
+  },
+  customSpacingRow: {
+    alignItems: 'center',
+    flexDirection: 'row',
+    gap: 8,
+  },
+  customSpacingLabel: {
+    width: 32,
+  },
+  customSpacingSlider: {
+    flex: 1,
+  },
+  customSpacingValue: {
+    minWidth: 28,
+    textAlign: 'right',
   },
   brightnessBar: {
     flex: 1,

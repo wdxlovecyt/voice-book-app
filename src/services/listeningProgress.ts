@@ -6,8 +6,7 @@ export type ListeningProgress = {
   source: string;
   bookId: string;
   chapterId: string;
-  segmentIndex: number;
-  segmentTime: number;
+  progress: number;
   roleVoices: Record<string, string>;
   narrationMode: NarrationMode;
   singleVoice: string;
@@ -38,7 +37,7 @@ function normalizeRoleVoices(value: unknown): Record<string, string> {
 }
 
 function normalizeNarrationMode(value: unknown): NarrationMode {
-  return value === 'single' ? 'single' : 'multi';
+  return value === 'multi' ? 'multi' : 'single';
 }
 
 function normalizeSingleVoice(value: unknown) {
@@ -56,8 +55,6 @@ function normalizeListeningProgress(value: unknown): ListeningProgress | null {
     typeof progress.source !== 'string' ||
     typeof progress.bookId !== 'string' ||
     typeof progress.chapterId !== 'string' ||
-    typeof progress.segmentIndex !== 'number' ||
-    typeof progress.segmentTime !== 'number' ||
     typeof progress.updatedAt !== 'number'
   ) {
     return null;
@@ -67,8 +64,9 @@ function normalizeListeningProgress(value: unknown): ListeningProgress | null {
     source: progress.source,
     bookId: progress.bookId,
     chapterId: progress.chapterId,
-    segmentIndex: progress.segmentIndex,
-    segmentTime: progress.segmentTime,
+    progress: typeof progress.progress === 'number'
+      ? Math.min(1, Math.max(0, progress.progress))
+      : 0,
     roleVoices: normalizeRoleVoices(progress.roleVoices),
     narrationMode: normalizeNarrationMode(progress.narrationMode),
     singleVoice: normalizeSingleVoice(progress.singleVoice),
@@ -144,10 +142,9 @@ export async function saveBookRoleVoices(
     source: target.source,
     bookId: target.bookId,
     chapterId: current?.chapterId ?? target.chapterId,
-    segmentIndex: current?.segmentIndex ?? 0,
-    segmentTime: current?.segmentTime ?? 0,
+    progress: current?.progress ?? 0,
     roleVoices,
-    narrationMode: current?.narrationMode ?? 'multi',
+    narrationMode: current?.narrationMode ?? 'single',
     singleVoice: current?.singleVoice ?? 'zh-CN-XiaoxiaoNeural',
     updatedAt: Date.now(),
   };
@@ -174,8 +171,7 @@ export async function saveBookNarrationSettings(
     source: target.source,
     bookId: target.bookId,
     chapterId: current?.chapterId ?? target.chapterId,
-    segmentIndex: current?.segmentIndex ?? 0,
-    segmentTime: current?.segmentTime ?? 0,
+    progress: current?.progress ?? 0,
     roleVoices: settings.roleVoices,
     narrationMode: settings.narrationMode,
     singleVoice: settings.singleVoice,
