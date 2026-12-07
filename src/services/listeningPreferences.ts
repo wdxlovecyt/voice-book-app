@@ -26,7 +26,7 @@ function normalizePlaybackRate(value: unknown) {
 }
 
 function normalizeNarrationMode(value: unknown): NarrationMode {
-  return value === 'single' ? 'single' : 'multi';
+  return value === 'multi' ? 'multi' : 'single';
 }
 
 function normalizeSingleVoice(value: unknown) {

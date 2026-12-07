@@ -15,6 +15,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import type { NarrationMode } from '../services/listeningProgress';
+import { roleVoicesStore } from '../stores/roleVoices';
 import type { TtsVoice } from '../types/tts';
 
 const VOICE_DISPLAY_NAMES: Record<string, string> = {
@@ -74,8 +75,6 @@ export function VoicePickerSheet({
   onSelectSingleVoice,
   narrationMode,
   roles,
-  roleVoices,
-  singleVoice,
   visible,
   voices,
 }: VoicePickerSheetProps) {
@@ -108,7 +107,10 @@ export function VoicePickerSheet({
             { label: '单角色', value: 'single' },
             { label: '多角色', value: 'multi' },
           ]}
-          onValueChange={(value) => onModeChange(value as NarrationMode)}
+          onValueChange={(value) => {
+            roleVoicesStore.setMode(value as NarrationMode);
+            onModeChange(value as NarrationMode);
+          }}
           style={styles.modeTabs}
           value={narrationMode}
         />
@@ -138,10 +140,17 @@ export function VoicePickerSheet({
               {filteredVoices.map((voice) => (
                 <Card
                   key={voice.name}
-                  onPress={() => onSelectSingleVoice(voice)}
+                  onPress={() => {
+                    roleVoicesStore.setVoices('single', {
+                      旁白: voice.name,
+                    });
+                    onSelectSingleVoice(voice);
+                    onDismiss();
+                  }}
                   style={[
                     styles.voiceCard,
-                    singleVoice === voice.name && styles.selectedVoiceCard,
+                    roleVoicesStore.single['旁白'] === voice.name &&
+                      styles.selectedVoiceCard,
                   ]}>
                   <Card.Content style={styles.voiceCardContent}>
                     <Text variant="titleMedium">
@@ -156,7 +165,8 @@ export function VoicePickerSheet({
           <ScrollView>
             {roles.map((role) => {
               const selectedVoice = voices.find(
-                (voice) => voice.name === roleVoices[role.speaker],
+                (voice) =>
+                  voice.name === roleVoicesStore.multi[role.speaker],
               );
 
               return (
@@ -187,6 +197,10 @@ export function VoicePickerSheet({
                           <Menu.Item
                             key={voice.name}
                             onPress={() => {
+                              roleVoicesStore.setVoices('multi', {
+                                ...roleVoicesStore.multi,
+                                [role.speaker]: voice.name,
+                              });
                               onSelect(role.speaker, voice);
                               setExpandedSpeaker(null);
                             }}

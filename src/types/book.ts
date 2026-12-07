@@ -104,6 +104,10 @@ export type BookChapterContent = {
   chapter_id: number;
   title: string;
   content: string;
+  originSegments: Array<{
+    content: string;
+    duration: number;
+  }>;
   total_chapters: number;
 };
 

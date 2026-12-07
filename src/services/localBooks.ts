@@ -118,6 +118,7 @@ export async function getLocalBookChapter(
     source: getSource(bookId),
     ...chapter,
     content: await file.text(),
+    originSegments: [],
     total_chapters: items.length,
   };
 }

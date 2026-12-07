@@ -4,15 +4,30 @@ const API_BASE_URL = 'https://huangwu.xin';
 const MAX_ROLE_ANALYSIS_BATCH_SIZE = 5;
 const ROLE_ANALYSIS_CONCURRENCY = 3;
 
+const CHARS_PER_SECOND = 4.5;
+
+export function getTextDuration(content: string) {
+  const text = content.replace(/\s/g, '');
+  const spoken = text.replace(/[，、；：。！？…“”‘’]/g, '').length;
+  const clauseCount = (text.match(/[，、；：]/g) ?? []).length;
+  const sentenceCount = (text.match(/[。！？]/g) ?? []).length;
+  const ellipsisCount = (text.match(/…+/g) ?? []).length;
+  return spoken / CHARS_PER_SECOND
+    + clauseCount * 0.15
+    + sentenceCount * 0.4
+    + ellipsisCount * 0.2;
+}
+
 export type ChapterRoleSegment = {
   type: 0 | 1 | 2;
   speaker: string;
   gender: 'male' | 'female' | 'unknown';
   text: string;
+  duration: number;
 };
 
 type RoleAnalysisResponse = {
-  segments: ChapterRoleSegment[];
+  segments: Array<Omit<ChapterRoleSegment, 'duration'>>;
 };
 
 type RoleBatchHandler = (segments: ChapterRoleSegment[]) => void;
@@ -34,7 +49,8 @@ async function analyzeRoleBatch(
   );
 
   if (!response.ok) {
-    throw new Error(`角色分析失败：${response.status}`);
+    const error = await response.json();
+    throw new Error(error.detail);
   }
 
   const result = (await response.json()) as RoleAnalysisResponse;
@@ -43,34 +59,32 @@ async function analyzeRoleBatch(
     throw new Error('角色分析未返回可朗读的正文分段。');
   }
 
-  return result.segments;
+  return result.segments.map((segment) => ({
+    ...segment,
+    duration: getTextDuration(segment.text),
+  }));
 }
 
 export async function analyzeChapterRoles(
-  content: string,
+  paragraphs: string[],
   onBatch?: RoleBatchHandler,
 ): Promise<ChapterRoleSegment[]> {
-  const paragraphs = content
-    .split(/\r?\n+/)
-    .map((paragraph) => paragraph.trim())
-    .filter(Boolean);
 
   if (!paragraphs.length) {
     throw new Error('章节正文为空，无法进行角色分析。');
   }
 
   const batches: string[] = [];
-  let startIndex = 0;
-  let batchSize = 1;
-
-  while (startIndex < paragraphs.length) {
+  for (
+    let startIndex = 0;
+    startIndex < paragraphs.length;
+    startIndex += MAX_ROLE_ANALYSIS_BATCH_SIZE
+  ) {
     batches.push(
       paragraphs
-        .slice(startIndex, startIndex + batchSize)
+        .slice(startIndex, startIndex + MAX_ROLE_ANALYSIS_BATCH_SIZE)
         .join('\n'),
     );
-    startIndex += batchSize;
-    batchSize = Math.min(batchSize + 1, MAX_ROLE_ANALYSIS_BATCH_SIZE);
   }
 
   const segments: ChapterRoleSegment[] = [];
@@ -112,17 +126,23 @@ export async function analyzeChapterRoles(
   return segments;
 }
 
-export async function synthesizeChapterSegment(
+export async function getAudio(
   segment: ChapterRoleSegment,
   voice: string,
-): Promise<ChapterSpeechSegment> {
+): Promise<ChapterSpeechSegment | null> {
+  const audio = await synthesizeSpeech({
+    text: segment.text,
+    voice,
+    rate: '+0%',
+    pitch: '+0Hz',
+  }).catch(() => null);
+
+  if (!audio) {
+    return null;
+  }
+
   return {
     ...segment,
-    audio: await synthesizeSpeech({
-      text: segment.text,
-      voice,
-      rate: '+0%',
-      pitch: '+0Hz',
-    }),
+    audio,
   };
 }
